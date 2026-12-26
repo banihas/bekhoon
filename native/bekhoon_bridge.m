@@ -3,15 +3,26 @@
 #import <AVFoundation/AVFoundation.h>
 #import <Foundation/Foundation.h>
 #import <Security/Security.h>
-#import <Carbon/Carbon.h>
 #import <dispatch/dispatch.h>
+#import <stdatomic.h>
 
 // Product state remains in Blood. This shim owns only short-lived OS handles and
 // copies data across explicit byte buffers; it never logs selected text or keys.
 static AVAudioPlayer *g_player = nil;
-static EventHotKeyRef g_hotkey = NULL;
 static id g_mouse_monitor = nil;
-static volatile int g_triggered = 0;
+static id g_activate_observer = nil;
+static pid_t g_last_external_pid = 0;
+static _Atomic int g_triggered = 0;
+
+static NSMutableArray *g_results = nil;
+static NSLock *g_results_lock = nil;
+static uint64_t g_next_request_id = 1;
+static NSURLSession *g_http_session = nil;
+
+static NSString *string_from_bytes(const uint8_t *bytes, size_t len) {
+    if (!bytes || len == 0) return @"";
+    return [[NSString alloc] initWithBytes:bytes length:len encoding:NSUTF8StringEncoding] ?: @"";
+}
 
 static int64_t copy_string(NSString *value, uint8_t *out, size_t cap) {
     if (!value || !out || cap == 0) return 0;
@@ -51,7 +62,43 @@ static BOOL secure_element(AXUIElementRef element) {
     return secure;
 }
 
+static void remember_external_app(NSRunningApplication *app) {
+    if (!app) return;
+    pid_t pid = app.processIdentifier;
+    if (pid > 0 && pid != NSProcessInfo.processInfo.processIdentifier) {
+        g_last_external_pid = pid;
+    }
+}
+
+static void install_workspace_observer(void) {
+    if (g_activate_observer) return;
+    remember_external_app([NSWorkspace sharedWorkspace].frontmostApplication);
+    g_activate_observer = [[NSWorkspace sharedWorkspace].notificationCenter
+        addObserverForName:NSWorkspaceDidActivateApplicationNotification
+        object:nil
+        queue:[NSOperationQueue mainQueue]
+        usingBlock:^(NSNotification *note) {
+            remember_external_app(note.userInfo[NSWorkspaceApplicationKey]);
+        }];
+}
+
 static AXUIElementRef focused_element(void) {
+    NSRunningApplication *front = [NSWorkspace sharedWorkspace].frontmostApplication;
+    pid_t self_pid = NSProcessInfo.processInfo.processIdentifier;
+    pid_t front_pid = front ? front.processIdentifier : 0;
+    if (front_pid == self_pid) {
+        if (g_last_external_pid <= 0) return NULL;
+        AXUIElementRef app = AXUIElementCreateApplication(g_last_external_pid);
+        if (!app) return NULL;
+        AXUIElementRef focused = NULL;
+        AXError error = AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute, (CFTypeRef *)&focused);
+        CFRelease(app);
+        if (error != kAXErrorSuccess || !focused) {
+            if (focused) CFRelease(focused);
+            return NULL;
+        }
+        return focused;
+    }
     AXUIElementRef system = AXUIElementCreateSystemWide();
     if (!system) return NULL;
     AXUIElementRef focused = NULL;
@@ -79,41 +126,283 @@ int64_t bekhoon_selected_text(uint8_t *out, size_t cap) {
     return copy_string(value, out, cap);
 }
 
-static void collect_accessible_text(AXUIElementRef element, NSMutableString *result, int depth) {
-    if (!element || depth > 64) return;
-    CFTypeRef role = NULL;
-    AXUIElementCopyAttributeValue(element, kAXRoleAttribute, &role);
-    BOOL skip = NO;
-    if (role && CFGetTypeID(role) == CFStringGetTypeID()) {
-        CFStringRef r = (CFStringRef)role;
-        skip = CFStringCompare(r, CFSTR("AXMenu"), 0) == kCFCompareEqualTo ||
-               CFStringCompare(r, CFSTR("AXMenuBar"), 0) == kCFCompareEqualTo ||
-               CFStringCompare(r, CFSTR("AXToolbar"), 0) == kCFCompareEqualTo;
-    }
-    if (role) CFRelease(role);
-    if (skip) return;
-
+static NSString *copy_attr_string(AXUIElementRef element, CFStringRef attr) {
     CFTypeRef value = NULL;
-    AXUIElementCopyAttributeValue(element, kAXValueAttribute, &value);
-    if (value && CFGetTypeID(value) == CFStringGetTypeID()) {
-        NSString *text = (__bridge NSString *)value;
-        if ([text length] > 0) {
-            [result appendString:text];
-            [result appendString:@"\n"];
+    if (!element) return nil;
+    if (AXUIElementCopyAttributeValue(element, attr, &value) != kAXErrorSuccess || !value) return nil;
+    NSString *result = nil;
+    if (CFGetTypeID(value) == CFStringGetTypeID()) {
+        result = [(__bridge NSString *)value copy];
+    }
+    CFRelease(value);
+    return result;
+}
+
+static BOOL bool_attr(AXUIElementRef element, CFStringRef attr) {
+    CFTypeRef value = NULL;
+    if (!element) return NO;
+    if (AXUIElementCopyAttributeValue(element, attr, &value) != kAXErrorSuccess || !value) return NO;
+    BOOL result = NO;
+    if (CFGetTypeID(value) == CFBooleanGetTypeID()) {
+        result = CFBooleanGetValue((CFBooleanRef)value) ? YES : NO;
+    }
+    CFRelease(value);
+    return result;
+}
+
+static BOOL string_has_code_hint(NSString *value) {
+    if (!value) return NO;
+    NSString *lower = [value lowercaseString];
+    return [lower containsString:@"code"] ||
+           [lower containsString:@"highlight"] ||
+           [lower containsString:@"monospace"] ||
+           [lower containsString:@"language-"] ||
+           [lower containsString:@"prettyprint"];
+}
+
+static BOOL dom_code_hint(AXUIElementRef element) {
+    CFTypeRef value = NULL;
+    if (!element) return NO;
+    if (AXUIElementCopyAttributeValue(element, CFSTR("AXDOMClassList"), &value) != kAXErrorSuccess || !value) return NO;
+    BOOL code = NO;
+    CFTypeID type = CFGetTypeID(value);
+    if (type == CFStringGetTypeID()) {
+        code = string_has_code_hint((__bridge NSString *)value);
+    } else if (type == CFArrayGetTypeID()) {
+        CFArrayRef array = (CFArrayRef)value;
+        CFIndex count = CFArrayGetCount(array);
+        for (CFIndex i = 0; i < count; i++) {
+            CFTypeRef item = CFArrayGetValueAtIndex(array, i);
+            if (item && CFGetTypeID(item) == CFStringGetTypeID() && string_has_code_hint((__bridge NSString *)item)) {
+                code = YES;
+                break;
+            }
         }
     }
-    if (value) CFRelease(value);
+    CFRelease(value);
+    return code;
+}
 
+static BOOL monospaced_font(AXUIElementRef element) {
+    CFTypeRef value = NULL;
+    if (!element) return NO;
+    if (AXUIElementCopyAttributeValue(element, CFSTR("AXFont"), &value) != kAXErrorSuccess || !value) return NO;
+    BOOL mono = NO;
+    if ([((__bridge id)value) isKindOfClass:[NSFont class]]) {
+        NSFont *font = (__bridge NSFont *)value;
+        mono = [font isFixedPitch] ? YES : NO;
+    }
+    CFRelease(value);
+    return mono;
+}
+
+static BOOL subtree_has_secure(AXUIElementRef element, int depth) {
+    if (!element || depth > 64) return NO;
+    if (secure_element(element)) return YES;
     CFTypeRef children = NULL;
-    AXUIElementCopyAttributeValue(element, kAXChildrenAttribute, &children);
-    if (children && CFGetTypeID(children) == CFArrayGetTypeID()) {
+    BOOL found = NO;
+    if (AXUIElementCopyAttributeValue(element, kAXChildrenAttribute, &children) == kAXErrorSuccess &&
+        children && CFGetTypeID(children) == CFArrayGetTypeID()) {
         CFArrayRef array = (CFArrayRef)children;
-        for (CFIndex i = 0; i < CFArrayGetCount(array); i++) {
+        CFIndex count = CFArrayGetCount(array);
+        for (CFIndex i = 0; i < count && !found; i++) {
             AXUIElementRef child = (AXUIElementRef)CFArrayGetValueAtIndex(array, i);
-            collect_accessible_text(child, result, depth + 1);
+            if (subtree_has_secure(child, depth + 1)) found = YES;
         }
     }
     if (children) CFRelease(children);
+    return found;
+}
+
+typedef enum {
+    BKR_ROOT = 0,
+    BKR_WEBAREA = 1,
+    BKR_SCROLLAREA = 2,
+    BKR_GROUP = 3,
+    BKR_PARAGRAPH = 4,
+    BKR_HEADING = 5,
+    BKR_STATICTEXT = 6,
+    BKR_LINK = 7,
+    BKR_TEXTFIELD = 8,
+    BKR_TABLE = 9,
+    BKR_GRID = 10,
+    BKR_ROW = 11,
+    BKR_CELL = 12,
+    BKR_FOOTER = 13,
+    BKR_HEADER = 14,
+    BKR_NAVIGATION = 15,
+    BKR_SIDEBAR = 16,
+    BKR_MENU = 17,
+    BKR_TOOLBAR = 18,
+    BKR_CODE = 19
+} BKRole;
+
+static int32_t role_code(NSString *role, NSString *subrole) {
+    if (!role) role = @"";
+    if (!subrole) subrole = @"";
+    if ([subrole isEqualToString:@"AXLandmarkContentInfo"] || [subrole containsString:@"Footer"]) return BKR_FOOTER;
+    if ([subrole isEqualToString:@"AXLandmarkBanner"] || [subrole containsString:@"Header"]) return BKR_HEADER;
+    if ([subrole isEqualToString:@"AXLandmarkNavigation"] ||
+        [subrole isEqualToString:@"AXLandmarkComplementary"] ||
+        [subrole isEqualToString:@"AXLandmarkSearch"] ||
+        [subrole containsString:@"Navigation"] ||
+        [subrole containsString:@"Sidebar"]) return BKR_NAVIGATION;
+    if ([role isEqualToString:@"AXWebArea"]) return BKR_WEBAREA;
+    if ([role isEqualToString:@"AXScrollArea"]) return BKR_SCROLLAREA;
+    if ([role isEqualToString:@"AXHeading"]) return BKR_HEADING;
+    if ([role isEqualToString:@"AXStaticText"]) return BKR_STATICTEXT;
+    if ([role isEqualToString:@"AXLink"]) return BKR_LINK;
+    if ([role isEqualToString:@"AXTextArea"]) return BKR_PARAGRAPH;
+    if ([role isEqualToString:@"AXTextField"] || [role isEqualToString:@"AXComboBox"]) return BKR_TEXTFIELD;
+    if ([role isEqualToString:@"AXTable"] || [role isEqualToString:@"AXOutline"] || [role isEqualToString:@"AXBrowser"]) return BKR_TABLE;
+    if ([role isEqualToString:@"AXGrid"]) return BKR_GRID;
+    if ([role isEqualToString:@"AXRow"]) return BKR_ROW;
+    if ([role isEqualToString:@"AXCell"]) return BKR_CELL;
+    if ([role isEqualToString:@"AXMenu"] || [role isEqualToString:@"AXMenuItem"] || [role isEqualToString:@"AXMenuBarItem"]) return BKR_MENU;
+    if ([role isEqualToString:@"AXToolbar"]) return BKR_TOOLBAR;
+    if ([role isEqualToString:@"AXSidebar"]) return BKR_SIDEBAR;
+    if (string_has_code_hint(role) || string_has_code_hint(subrole)) return BKR_CODE;
+    return BKR_GROUP;
+}
+
+typedef struct {
+    NSMutableData *records;
+    NSMutableString *flat;
+    uint64_t record_count;
+    uint64_t flat_len;
+    BOOL flat_has_text;
+    int64_t root_text_start;
+} CollectContext;
+
+static uint64_t append_flat(CollectContext *ctx, NSString *text) {
+    if (ctx->flat_has_text) {
+        [ctx->flat appendString:@"\n"];
+        ctx->flat_len += 1;
+    }
+    uint64_t start = ctx->flat_len;
+    [ctx->flat appendString:text];
+    ctx->flat_len += (uint64_t)[text lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+    ctx->flat_has_text = YES;
+    return start;
+}
+
+static uint64_t append_record(CollectContext *ctx, uint64_t parent, int32_t role, uint32_t flags, NSString *text) {
+    NSData *text_data = [text dataUsingEncoding:NSUTF8StringEncoding] ?: [NSData data];
+    uint64_t index = ctx->record_count++;
+    NSString *header = [NSString stringWithFormat:@"%d %u %llu %llu\n",
+        role, flags, (unsigned long long)parent, (unsigned long long)[text_data length]];
+    [ctx->records appendData:[header dataUsingEncoding:NSUTF8StringEncoding]];
+    [ctx->records appendData:text_data];
+    [ctx->records appendData:[@"\n" dataUsingEncoding:NSUTF8StringEncoding]];
+    return index;
+}
+
+static BOOL collect_node(AXUIElementRef element, CollectContext *ctx, uint64_t parent_index, int depth, BOOL inherited_hidden, BOOL is_root) {
+    if (!element || depth > 64) return NO;
+    if (secure_element(element)) return YES;
+    NSString *role_str = copy_attr_string(element, kAXRoleAttribute);
+    if (role_str && ([role_str isEqualToString:@"AXMenu"] ||
+                     [role_str isEqualToString:@"AXMenuBar"] ||
+                     [role_str isEqualToString:@"AXToolbar"])) {
+        return NO;
+    }
+    NSString *subrole_str = copy_attr_string(element, kAXSubroleAttribute);
+    NSString *text = copy_attr_string(element, kAXValueAttribute);
+    CFTypeRef children = NULL;
+    AXUIElementCopyAttributeValue(element, kAXChildrenAttribute, &children);
+    BOOL has_children = children && CFGetTypeID(children) == CFArrayGetTypeID() && CFArrayGetCount((CFArrayRef)children) > 0;
+    BOOL secure_descendant = NO;
+    if (text.length > 0 && has_children) {
+        CFArrayRef array = (CFArrayRef)children;
+        CFIndex count = CFArrayGetCount(array);
+        for (CFIndex i = 0; i < count && !secure_descendant; i++) {
+            AXUIElementRef child = (AXUIElementRef)CFArrayGetValueAtIndex(array, i);
+            if (subtree_has_secure(child, depth + 1)) secure_descendant = YES;
+        }
+    }
+    if (secure_descendant) text = nil;
+    int32_t role = role_code(role_str, subrole_str);
+    NSString *description = copy_attr_string(element, kAXRoleDescriptionAttribute);
+    BOOL code_hint = string_has_code_hint(role_str) ||
+                     string_has_code_hint(subrole_str) ||
+                     string_has_code_hint(description) ||
+                     dom_code_hint(element);
+    BOOL mono = monospaced_font(element);
+    if (code_hint) role = BKR_CODE;
+    BOOL hidden = inherited_hidden || bool_attr(element, kAXHiddenAttribute);
+    uint32_t flags = (hidden ? 1u : 0u) | (mono ? 4u : 0u) | (code_hint ? 8u : 0u);
+    BOOL text_nonempty = text.length > 0;
+    BOOL structural = role == BKR_TABLE || role == BKR_GRID || role == BKR_ROW || role == BKR_CELL ||
+                      role == BKR_FOOTER || role == BKR_HEADER || role == BKR_NAVIGATION ||
+                      role == BKR_SIDEBAR || role == BKR_CODE;
+    uint64_t child_parent = parent_index;
+    if (text_nonempty) {
+        uint64_t flat_start = append_flat(ctx, text);
+        if (is_root) ctx->root_text_start = (int64_t)flat_start;
+        child_parent = append_record(ctx, parent_index, role, flags, text);
+    } else if (structural) {
+        child_parent = append_record(ctx, parent_index, role, flags, @"");
+    }
+    BOOL any_secure = secure_descendant;
+    if (has_children) {
+        CFArrayRef array = (CFArrayRef)children;
+        CFIndex count = CFArrayGetCount(array);
+        for (CFIndex i = 0; i < count; i++) {
+            AXUIElementRef child = (AXUIElementRef)CFArrayGetValueAtIndex(array, i);
+            if (collect_node(child, ctx, child_parent, depth + 1, hidden, NO)) any_secure = YES;
+        }
+    }
+    if (children) CFRelease(children);
+    return any_secure;
+}
+
+static uint64_t compute_anchor(AXUIElementRef focused, NSString *root_value, int64_t root_text_start, NSMutableString *flat) {
+    if (!focused || flat.length == 0) return UINT64_MAX;
+    NSString *selected = copy_attr_string(focused, kAXSelectedTextAttribute);
+    CFRange range = {0, 0};
+    BOOL has_range = NO;
+    CFTypeRef range_value = NULL;
+    if (AXUIElementCopyAttributeValue(focused, kAXSelectedTextRangeAttribute, &range_value) == kAXErrorSuccess &&
+        range_value && CFGetTypeID(range_value) == AXValueGetTypeID()) {
+        if (AXValueGetValue((AXValueRef)range_value, kAXValueCFRangeType, &range)) {
+            has_range = range.location >= 0 && range.length >= 0;
+        }
+    }
+    if (range_value) CFRelease(range_value);
+    if (root_value && root_text_start >= 0 && has_range) {
+        NSInteger end = range.location + range.length;
+        if (end >= 0 && end <= (NSInteger)root_value.length) {
+            NSString *prefix = [root_value substringToIndex:(NSUInteger)end];
+            NSUInteger bytes = [prefix lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+            return (uint64_t)root_text_start + (uint64_t)bytes;
+        }
+    }
+    if (!selected || selected.length == 0) return UINT64_MAX;
+    NSRange search = NSMakeRange(0, flat.length);
+    BOOL found = NO;
+    NSRange best = NSMakeRange(0, 0);
+    NSInteger best_distance = NSIntegerMax;
+    while (search.length > 0) {
+        NSRange r = [flat rangeOfString:selected options:NSLiteralSearch range:search];
+        if (r.location == NSNotFound) break;
+        found = YES;
+        if (!has_range) {
+            best = r;
+            break;
+        }
+        NSInteger delta = (NSInteger)r.location - (NSInteger)range.location;
+        NSInteger distance = delta < 0 ? -delta : delta;
+        if (distance < best_distance) {
+            best_distance = distance;
+            best = r;
+        }
+        NSUInteger next = r.location + (r.length > 0 ? r.length : 1);
+        if (next >= flat.length) break;
+        search = NSMakeRange(next, flat.length - next);
+    }
+    if (!found) return UINT64_MAX;
+    NSString *prefix = [flat substringToIndex:NSMaxRange(best)];
+    return (uint64_t)[prefix lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
 }
 
 int64_t bekhoon_document_text(uint8_t *out, size_t cap) {
@@ -122,55 +411,138 @@ int64_t bekhoon_document_text(uint8_t *out, size_t cap) {
         if (focused) CFRelease(focused);
         return 0;
     }
-    NSMutableString *result = [NSMutableString stringWithCapacity:4096];
-    collect_accessible_text(focused, result, 0);
+    CollectContext ctx;
+    ctx.records = [NSMutableData data];
+    ctx.flat = [NSMutableString string];
+    ctx.record_count = 0;
+    ctx.flat_len = 0;
+    ctx.flat_has_text = NO;
+    ctx.root_text_start = -1;
+    collect_node(focused, &ctx, UINT64_MAX, 0, NO, YES);
+    NSString *root_value = copy_attr_string(focused, kAXValueAttribute);
+    uint64_t anchor = compute_anchor(focused, root_value, ctx.root_text_start, ctx.flat);
     CFRelease(focused);
-    return copy_string(result, out, cap);
+    NSMutableData *packet = [NSMutableData data];
+    NSString *header = [NSString stringWithFormat:@"BKD1 %llu\n", (unsigned long long)anchor];
+    [packet appendData:[header dataUsingEncoding:NSUTF8StringEncoding]];
+    [packet appendData:ctx.records];
+    if ([packet length] == 0 || [packet length] > cap) return 0;
+    return copy_data(packet, out, cap);
 }
 
-static NSString *string_from_bytes(const uint8_t *bytes, size_t len) {
-    if (!bytes || len == 0) return @"";
-    return [[NSString alloc] initWithBytes:bytes length:len encoding:NSUTF8StringEncoding] ?: @"";
+static void results_init(void) {
+    if (!g_results) {
+        g_results = [NSMutableArray array];
+        g_results_lock = [NSLock new];
+    }
 }
 
-static int64_t request_url(NSString *method, NSString *path, NSString *key, NSData *body, uint8_t *out, size_t cap) {
+static void store_result(uint64_t req_id, int64_t kind, int64_t status, NSData *data) {
+    results_init();
+    NSDictionary *entry = @{
+        @"id": @(req_id),
+        @"kind": @(kind),
+        @"status": @(status),
+        @"data": data ?: [NSData data]
+    };
+    [g_results_lock lock];
+    [g_results addObject:entry];
+    [g_results_lock unlock];
+}
+
+static NSURLSession *http_session(void) {
+    if (!g_http_session) {
+        NSURLSessionConfiguration *configuration = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+        configuration.timeoutIntervalForRequest = 30.0;
+        g_http_session = [NSURLSession sessionWithConfiguration:configuration];
+    }
+    return g_http_session;
+}
+
+static NSURLRequest *build_request(NSString *method, NSString *path, NSString *key, NSData *body) {
+    if (!path) return nil;
     NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"https://openrouter.ai/api/v1%@", path]];
-    if (!url) return -400;
+    if (!url) return nil;
     NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
     request.HTTPMethod = method;
     request.timeoutInterval = 30.0;
-    if ([key length] > 0) [request setValue:[NSString stringWithFormat:@"Bearer %@", key] forHTTPHeaderField:@"Authorization"];
+    if (key.length > 0) [request setValue:[NSString stringWithFormat:@"Bearer %@", key] forHTTPHeaderField:@"Authorization"];
     [request setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
-    request.HTTPBody = body;
+    if (body) request.HTTPBody = body;
+    return request;
+}
 
-    dispatch_semaphore_t done = dispatch_semaphore_create(0);
-    __block NSData *response = nil;
-    __block NSInteger status = -1;
-    NSURLSessionConfiguration *configuration = [NSURLSessionConfiguration ephemeralSessionConfiguration];
-    NSURLSession *session = [NSURLSession sessionWithConfiguration:configuration];
-    NSURLSessionDataTask *task = [session dataTaskWithRequest:request completionHandler:^(NSData *data, NSURLResponse *raw, NSError *error) {
-        if (error) status = -1;
-        else status = [(NSHTTPURLResponse *)raw statusCode];
-        response = [data copy];
-        dispatch_semaphore_signal(done);
-    }];
+static uint64_t start_http_request(NSString *method, NSString *path, NSString *key, NSData *body, uint64_t kind) {
+    results_init();
+    uint64_t req_id = g_next_request_id++;
+    NSURLRequest *request = build_request(method, path, key, body);
+    if (!request) {
+        store_result(req_id, (int64_t)kind, -400, nil);
+        return req_id;
+    }
+    NSURLSessionDataTask *task = [http_session() dataTaskWithRequest:request
+        completionHandler:^(NSData *data, NSURLResponse *raw, NSError *error) {
+            int64_t status = -1;
+            NSData *payload = nil;
+            if (!error && [raw isKindOfClass:[NSHTTPURLResponse class]]) {
+                NSInteger code = [(NSHTTPURLResponse *)raw statusCode];
+                if (code >= 200 && code < 300) {
+                    status = 0;
+                    payload = data ? [data copy] : [NSData data];
+                } else {
+                    status = (int64_t)code;
+                }
+            }
+            store_result(req_id, (int64_t)kind, status, payload);
+        }];
     [task resume];
-    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
-    int64_t copied = 0;
-    if (status >= 200 && status < 300) copied = copy_data(response, out, cap);
-    [session invalidateAndCancel];
-    if (status < 0) return -1;
-    if (status < 200 || status >= 300) return -status;
-    return copied;
+    return req_id;
 }
 
-int64_t bekhoon_fetch_json(const uint8_t *path, size_t path_len, const uint8_t *key, size_t key_len, uint8_t *out, size_t cap) {
-    return request_url(@"GET", string_from_bytes(path, path_len), string_from_bytes(key, key_len), nil, out, cap);
+uint64_t bekhoon_fetch_start(const uint8_t *path, size_t path_len, const uint8_t *key, size_t key_len, uint64_t kind) {
+    return start_http_request(@"GET", string_from_bytes(path, path_len), string_from_bytes(key, key_len), nil, kind);
 }
 
-int64_t bekhoon_synthesize(const uint8_t *body, size_t body_len, const uint8_t *key, size_t key_len, uint8_t *out, size_t cap) {
+uint64_t bekhoon_synthesize_start(const uint8_t *body, size_t body_len, const uint8_t *key, size_t key_len, uint64_t kind) {
     NSData *json = [NSData dataWithBytes:body length:body_len];
-    return request_url(@"POST", @"/audio/speech", string_from_bytes(key, key_len), json, out, cap);
+    return start_http_request(@"POST", @"/audio/speech", string_from_bytes(key, key_len), json, kind);
+}
+
+int64_t bekhoon_peek_result(int64_t *meta, size_t meta_len) {
+    if (!meta || meta_len < 4) return 0;
+    results_init();
+    BOOL has = NO;
+    [g_results_lock lock];
+    if (g_results.count > 0) {
+        NSDictionary *entry = g_results[0];
+        meta[0] = [entry[@"id"] longLongValue];
+        meta[1] = [entry[@"kind"] longLongValue];
+        meta[2] = [entry[@"status"] longLongValue];
+        meta[3] = (int64_t)[(NSData *)entry[@"data"] length];
+        has = YES;
+    }
+    [g_results_lock unlock];
+    return has ? 1 : 0;
+}
+
+int64_t bekhoon_take_result(uint8_t *out, size_t cap) {
+    results_init();
+    NSData *data = nil;
+    [g_results_lock lock];
+    if (g_results.count > 0) {
+        NSDictionary *entry = g_results[0];
+        data = entry[@"data"];
+        [g_results removeObjectAtIndex:0];
+    }
+    [g_results_lock unlock];
+    return copy_data(data, out, cap);
+}
+
+void bekhoon_drop_result(void) {
+    results_init();
+    [g_results_lock lock];
+    if (g_results.count > 0) [g_results removeObjectAtIndex:0];
+    [g_results_lock unlock];
 }
 
 int64_t bekhoon_play_audio(const uint8_t *audio, size_t audio_len, const uint8_t *format, size_t format_len) {
@@ -191,17 +563,6 @@ void bekhoon_stop_audio(void) {
     [g_player stop];
     g_player = nil;
 }
-void bekhoon_wait_audio(void) {
-    while (g_player && [g_player isPlaying]) {
-        if (g_triggered != 0) {
-            [g_player stop];
-            g_player = nil;
-            return;
-        }
-        NSDate *until = [NSDate dateWithTimeIntervalSinceNow:0.05];
-        [[NSRunLoop currentRunLoop] runUntilDate:until];
-    }
-}
 
 int64_t bekhoon_read_key(uint8_t *out, size_t cap) {
     NSDictionary *query = @{
@@ -220,26 +581,33 @@ int64_t bekhoon_read_key(uint8_t *out, size_t cap) {
 }
 
 int64_t bekhoon_write_key(const uint8_t *key, size_t key_len) {
+    if (!key || key_len == 0) return 0;
     NSDictionary *query = @{
         (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
         (__bridge id)kSecAttrService: @"com.banihas.bekhoon.openrouter",
         (__bridge id)kSecAttrAccount: @"api-key"
     };
-    SecItemDelete((__bridge CFDictionaryRef)query);
     NSData *data = [NSData dataWithBytes:key length:key_len];
-    NSMutableDictionary *item = [query mutableCopy];
-    item[(__bridge id)kSecValueData] = data;
-    return SecItemAdd((__bridge CFDictionaryRef)item, NULL) == errSecSuccess ? 1 : 0;
+    NSDictionary *attributes = @{(__bridge id)kSecValueData: data};
+    OSStatus status = SecItemUpdate((__bridge CFDictionaryRef)query, (__bridge CFDictionaryRef)attributes);
+    if (status == errSecItemNotFound) {
+        NSMutableDictionary *item = [query mutableCopy];
+        item[(__bridge id)kSecValueData] = data;
+        status = SecItemAdd((__bridge CFDictionaryRef)item, NULL);
+    }
+    return status == errSecSuccess ? 1 : 0;
 }
 
-void bekhoon_clear_key(void) {
+int64_t bekhoon_clear_key(void) {
     NSDictionary *query = @{
         (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
         (__bridge id)kSecAttrService: @"com.banihas.bekhoon.openrouter",
         (__bridge id)kSecAttrAccount: @"api-key"
     };
-    SecItemDelete((__bridge CFDictionaryRef)query);
+    OSStatus status = SecItemDelete((__bridge CFDictionaryRef)query);
+    return (status == errSecSuccess || status == errSecItemNotFound) ? 1 : 0;
 }
+
 static NSString *preference_key(const uint8_t *key, size_t len) {
     return string_from_bytes(key, len);
 }
@@ -268,61 +636,18 @@ void bekhoon_set_string(const uint8_t *key, size_t key_len, const uint8_t *value
     [[NSUserDefaults standardUserDefaults] setObject:text forKey:name];
 }
 
-static void post_hotkey_event(void) {
-    NSEvent *event = [NSEvent keyEventWithType:NSEventTypeKeyDown
-        location:NSMakePoint(0, 0)
-        modifierFlags:(NSEventModifierFlagCommand | NSEventModifierFlagOption)
-        timestamp:0
-        windowNumber:0
-        context:nil
-        characters:@"r"
-        charactersIgnoringModifiers:@"r"
-        isARepeat:NO
-        keyCode:kVK_ANSI_R];
-    if (event) [NSApp sendEvent:event];
-}
-
-static void post_tick_event(void) {
-    NSEvent *event = [NSEvent keyEventWithType:NSEventTypeKeyDown
-        location:NSMakePoint(0, 0)
-        modifierFlags:0
-        timestamp:0
-        windowNumber:0
-        context:nil
-        characters:@""
-        charactersIgnoringModifiers:@""
-        isARepeat:NO
-        keyCode:kVK_F12];
-    if (event) [NSApp sendEvent:event];
-}
-
-static OSStatus hotkey_handler(EventHandlerCallRef next, EventRef event, void *data) {
-    EventHotKeyID id;
-    GetEventParameter(event, kEventParamDirectObject, typeEventHotKeyID, NULL, sizeof(id), NULL, &id);
-    g_triggered = 1;
-    dispatch_async(dispatch_get_main_queue(), ^{ post_hotkey_event(); });
-    return noErr;
-}
-
 int64_t bekhoon_register_monitors(void) {
-    if (!g_hotkey) {
-        EventHotKeyID id = { .signature = 'BKHN', .id = 1 };
-        EventTypeSpec hotkey_type = { kEventClassKeyboard, kEventHotKeyPressed };
-        InstallApplicationEventHandler(NewEventHandlerUPP(hotkey_handler), 1, &hotkey_type, NULL, NULL);
-        RegisterEventHotKey(kVK_ANSI_R, optionKey | cmdKey, id, GetApplicationEventTarget(), 0, &g_hotkey);
-    }
+    install_workspace_observer();
     if (!g_mouse_monitor) {
         NSEventMask mask = NSEventMaskLeftMouseUp | NSEventMaskRightMouseUp;
         g_mouse_monitor = [NSEvent addGlobalMonitorForEventsMatchingMask:mask handler:^(NSEvent *event) {
-            g_triggered = 2;
-            dispatch_async(dispatch_get_main_queue(), ^{ post_tick_event(); });
+            (void)event;
+            atomic_store_explicit(&g_triggered, 1, memory_order_release);
         }];
     }
     return 1;
 }
 
 int64_t bekhoon_poll_trigger(void) {
-    int value = g_triggered;
-    g_triggered = 0;
-    return value;
+    return atomic_exchange_explicit(&g_triggered, 0, memory_order_acq_rel);
 }

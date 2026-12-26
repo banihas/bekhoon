@@ -19,7 +19,7 @@ test "catalog parser reads saved endpoint fixtures" {
     }
 }
 
-test "saved live catalogs have speech models" {
+test "saved live catalogs parse voices, formats, units and playability" {
     provide { std.sys.Host } {
         let audio = std.sys.Fs.read_text("fixtures/audio_speech_models.json")?
         let pricing = std.sys.Fs.read_text("fixtures/speech_models.json")?
@@ -27,16 +27,34 @@ test "saved live catalogs have speech models" {
         let pricing_models = parse_models(pricing)
         assert audio_models.len() > 0
         assert pricing_models.len() > 0
-        assert !audio_models[0].id.is_empty()
+        let qwen_index = model_index(audio_models.view_of(), "qwen/qwen-audio-3.1-tts-next")
+        assert audio_models[qwen_index].id == "qwen/qwen-audio-3.1-tts-next"
+        assert audio_models[qwen_index].voices.is_empty()
+        assert audio_models[qwen_index].formats.contains("mp3")
+        assert audio_models[qwen_index].formats.contains("wav")
+        let fish_index = model_index(audio_models.view_of(), "fish-audio/s3-pro")
+        assert audio_models[fish_index].id == "fish-audio/s3-pro"
+        assert audio_models[fish_index].voices.is_empty()
+        let heygen_index = model_index(audio_models.view_of(), "heygen/heygen-voice-1-turbo")
+        assert audio_models[heygen_index].id == "heygen/heygen-voice-1-turbo"
+        assert audio_models[heygen_index].formats.len() == 1
+        assert playable_format(audio_models[heygen_index]).is_empty()
+        let default_index = model_index(audio_models.view_of(), "resembleai/chatterbox-multilingual")
+        assert audio_models[default_index].voices.len() == 1
+        assert playable_format(audio_models[default_index]) == "mp3"
         let merged = merge_catalog(audio_models, move pricing_models)
         assert merged.len() > 0
+        let merged_qwen = model_index(merged.view_of(), "qwen/qwen-audio-3.1-tts-next")
+        assert merged[merged_qwen].cost.contains("input tokens")
+        assert !merged[merged_qwen].cost.contains("characters")
     }
 }
 
 test "pricing keeps metering units explicit" {
     assert cost_for("elevenlabs/eleven-flash-v2.5", "0.00004", "0") == "$40.0 / 1M characters"
     assert cost_for("google/gemini-tts", "0.0000005", "0.000009") == "$0.5 / 1M input tokens + $9.0 / 1M output tokens"
-    assert cost_for("bytedance/seed-tts", "0", "0.00003") == "$30.0 / second (est.)"
+    assert cost_for("bytedance/seed-tts", "0", "0.00003") == "$0.00003 / second (est.)"
+    assert cost_for("demo/free", "0", "0") == "Free"
 }
 
 test "quality without benchmark is honest" {
@@ -59,6 +77,34 @@ test "sentence chunking preserves order and limits" {
     assert joined.ends_with("Final.")
 }
 
+test "chunking respects unicode boundaries and character limits" {
+    let source = std.text.with_capacity(4200)
+    source.push("a")
+    source.push(std.text.repeat("é", 2000))
+    let chunks = chunk_text(source, 1800)
+    assert chunks.len() >= 2
+    let total_chars: u64 = 0
+    for chunk in chunks {
+        assert std.text.char_count(chunk) <= 1800
+        total_chars += std.text.char_count(chunk)
+    }
+    assert total_chars == 2001
+}
+
+test "document packet parses roles, flags and anchor" {
+    let packet = "BKD1 7\n6 8 18446744073709551615 10\nfixed text\n13 1 0 4\nfoot\n"
+    let doc = parse_document(packet)
+    assert doc.anchor == 7
+    assert doc.nodes.len() == 2
+    assert doc.nodes[0].role == AxRole.StaticText
+    assert doc.nodes[0].dom_hint.contains("code")
+    assert doc.nodes[0].text == "fixed text"
+    assert doc.nodes[1].role == AxRole.Footer
+    assert doc.nodes[1].hidden
+    assert doc.nodes[1].parent == 0
+    assert doc.nodes[1].text == "foot"
+}
+
 test "continuation skips configured AX regions" {
     let nodes = []
     nodes.push(ax_node(std.u64.MAX, .Root, ""))
@@ -71,7 +117,9 @@ test "continuation skips configured AX regions" {
     nodes.push(ax_node(0, .Navigation, "Navigation"))
     nodes.push(ax_node(7, .Link, "Home"))
     nodes.push(ax_node(0, .Paragraph, "Normal continuation."))
-    let result = extract_continuation(nodes, 1, SkipSettings {})
+    let anchor = "Selected paragraph.".len()
+    let doc = Document { nodes: move nodes, anchor }
+    let result = continuation_from_document(doc, "Selected paragraph.", SkipSettings {})
     assert result.contains("Normal continuation.")
     assert !result.contains("Cell one")
     assert !result.contains("Footer child")
@@ -79,17 +127,24 @@ test "continuation skips configured AX regions" {
     assert !result.contains("Home")
 }
 
-test "continuation starts after exact selection" {
-    let document = "Intro selection ends here. Following paragraph.\nFinal paragraph."
-    let tail = continuation_after(document, "selection")
-    assert tail.starts_with(" ends here.")
-    let filtered = filter_continuation(tail, SkipSettings {})
-    assert filtered.contains("Following paragraph.")
-    assert filtered.contains("Final paragraph.")
+test "continuation uses selection anchor instead of first occurrence" {
+    let nodes = []
+    nodes.push(ax_node(std.u64.MAX, .Paragraph, "selection"))
+    nodes.push(ax_node(std.u64.MAX, .Paragraph, "earlier copy"))
+    nodes.push(ax_node(std.u64.MAX, .Paragraph, "selection"))
+    nodes.push(ax_node(std.u64.MAX, .Paragraph, "Following paragraph."))
+    let anchor = "selection".len() + 1 + "earlier copy".len() + 1 + "selection".len()
+    let doc = Document { nodes: move nodes, anchor }
+    let result = continuation_from_document(doc, "selection", SkipSettings {})
+    assert result == "Following paragraph."
+    assert !result.contains("earlier copy")
 }
 
 test "missing continuation point is explicit" {
-    assert continuation_after("A document", "missing").is_empty()
+    let nodes: Vec<AxNode> = []
+    nodes.push(ax_node(std.u64.MAX, .Paragraph, "A document"))
+    let doc = Document { nodes: move nodes, anchor: std.u64.MAX }
+    assert continuation_from_document(doc, "missing", SkipSettings {}).is_empty()
 }
 
 test "explicit speech payload omits unsupported voice" {
@@ -105,4 +160,10 @@ test "speech payload escapes user text" {
     assert payload.contains("\\\"hi\\\"")
     assert payload.contains("\\n")
     assert payload.contains("\"voice\":\"nova\"")
+}
+
+test "speech payload escapes JSON control characters" {
+    let input = "a\tb\rc\u{0008}d\u{000C}e\u{0001}f"
+    let payload = speech_payload(SpeechRequest { model: "demo/voice", input, voice: "nova", response_format: "wav", omit_voice: false })
+    assert payload.contains("a\\tb\\rc\\bd\\fe\\u0001f")
 }

@@ -54,6 +54,11 @@ priv fn ax_node(parent: u64, role: AxRole, text: str) -> AxNode {
     AxNode { parent, role, text: text.clone() }
 }
 
+pub struct Document {
+    nodes: Vec<AxNode>
+    anchor: u64 = std.u64.MAX
+}
+
 pub struct Model {
     id: str
     name: str
@@ -70,229 +75,500 @@ priv fn find_or(text: str, needle: str, from: u64) -> u64 {
     text.find_from(needle, from) ?? std.u64.MAX
 }
 
-priv fn skip_space(text: str, start: u64) -> u64 {
-    let i = start
-    while i < text.len() && text.byte(i) <= ' ' {
-        i += 1
+priv fn read_u64(text: str, start: u64) -> (u64, u64) {
+    let at = start
+    while at < text.len() && (text.byte(at) == ' ' || text.byte(at) == '\t') {
+        at += 1
     }
-    i
+    let value: u64 = 0
+    while at < text.len() {
+        let b = text.byte(at)
+        if b < '0' || b > '9' { break }
+        value = value * 10 + (b - '0').to_u64()
+        at += 1
+    }
+    (value, at)
 }
 
-priv fn json_string_at(text: str, start: u64) -> str {
-    if start >= text.len() || text.byte(start) != '"' { return "" }
-    let i = start + 1
-    while i < text.len() {
-        if text.byte(i) == '"' && text.byte(i - 1) != '\\' {
-            let raw: view str = text[start + 1..i]
-            let owned = raw.to_owned()
-            return owned.replace("\\\"", "\"").replace("\\n", " ").replace("\\\\", "\\")
+priv fn role_from_u64(code: u64) -> AxRole {
+    match code {
+        0 => .Root,
+        1 => .WebArea,
+        2 => .ScrollArea,
+        4 => .Paragraph,
+        5 => .Heading,
+        6 => .StaticText,
+        7 => .Link,
+        8 => .TextField,
+        9 => .Table,
+        10 => .Grid,
+        11 => .Row,
+        12 => .Cell,
+        13 => .Footer,
+        14 => .Header,
+        15 => .Navigation,
+        16 => .Sidebar,
+        17 => .Menu,
+        18 => .Toolbar,
+        19 => .Code,
+        _ => .Group
+    }
+}
+
+pub fn parse_document(packet: str) -> Document {
+    if packet.is_empty() || !packet.starts_with("BKD1 ") {
+        return Document { nodes: [], anchor: std.u64.MAX }
+    }
+    let (anchor, after_anchor) = read_u64(packet, 5)
+    if after_anchor >= packet.len() || packet.byte(after_anchor) != '\n' {
+        return Document { nodes: [], anchor: std.u64.MAX }
+    }
+    let nodes: Vec<AxNode> = []
+    let at: u64 = after_anchor + 1
+    while at < packet.len() {
+        let (role_raw, a1) = read_u64(packet, at)
+        let (flags_raw, a2) = read_u64(packet, a1)
+        let (parent_raw, a3) = read_u64(packet, a2)
+        let (text_len, a4) = read_u64(packet, a3)
+        if a4 >= packet.len() || packet.byte(a4) != '\n' { break }
+        let text_start = a4 + 1
+        let text_end = text_start + text_len
+        if text_end > packet.len() { break }
+        let text = packet[text_start..text_end].clone()
+        let dom_hint = if (flags_raw & 8) != 0 { "code" } else { "" }
+        nodes.push(AxNode {
+            parent: parent_raw,
+            role: role_from_u64(role_raw),
+            text,
+            hidden: (flags_raw & 1) != 0,
+            offscreen: (flags_raw & 2) != 0,
+            monospaced: (flags_raw & 4) != 0,
+            dom_hint
+        })
+        if text_end < packet.len() && packet.byte(text_end) == '\n' {
+            at = text_end + 1
+        } else {
+            at = text_end
         }
-        i += 1
+    }
+    Document { nodes, anchor }
+}
+
+priv fn flatten_nodes(nodes: [AxNode]) -> str {
+    let parts: Vec<str> = []
+    for node in nodes {
+        if !node.text.is_empty() {
+            parts.push(node.text.clone())
+        }
+    }
+    std.text.join(parts, "\n")
+}
+
+pub fn document_text_empty(doc: Document) -> bool {
+    for node in doc.nodes {
+        if !node.text.is_empty() { return false }
+    }
+    true
+}
+
+priv fn role_is_skip(role: AxRole, settings: SkipSettings) -> bool {
+    match role {
+        .Table | .Grid | .Row | .Cell => settings.tables
+        .Footer | .Header => settings.footers
+        .Navigation | .Sidebar | .Menu | .Toolbar => settings.navigation
+        .Code => settings.code
+        _ => false
+    }
+}
+
+priv fn has_skipped_parent(nodes: [AxNode], index: u64, settings: SkipSettings) -> bool {
+    let current = nodes[index].parent
+    while current != std.u64.MAX && current < nodes.len() {
+        if role_is_skip(nodes[current].role, settings) { return true }
+        let next = nodes[current].parent
+        if next == current { break }
+        current = next
+    }
+    false
+}
+
+priv fn code_like(node: AxNode) -> bool {
+    if node.monospaced || node.dom_hint.contains("code") || node.dom_hint.contains("highlight") { return true }
+    let signals: u64 = 0
+    if node.text.contains("{") { signals += 1 }
+    if node.text.contains("=>") { signals += 1 }
+    if node.text.contains("function ") || node.text.contains("def ") || node.text.contains("const ") { signals += 1 }
+    if node.text.contains(";") && node.text.contains("(") { signals += 1 }
+    signals >= 2
+}
+
+pub fn continuation_from_document(doc: Document, selected: str, settings: SkipSettings) -> str {
+    let nodes = doc.nodes.view_of()
+    let anchor: u64 = if doc.anchor != std.u64.MAX {
+        doc.anchor
+    } else {
+        if selected.is_empty() { return "" }
+        let flat = flatten_nodes(nodes)
+        let position = find_or(flat, selected, 0)
+        if position == std.u64.MAX { return "" }
+        position + selected.len()
+    }
+    let output: Vec<str> = []
+    let last: str = ""
+    let cursor: u64 = 0
+    let first = true
+    for i in 0..nodes.len() {
+        let node = nodes[i]
+        if node.text.is_empty() { continue }
+        let node_start = if first { 0 } else { cursor + 1 }
+        let node_end = node_start + node.text.len()
+        cursor = node_end
+        first = false
+        if node_end <= anchor { continue }
+        if node.hidden || node.offscreen { continue }
+        if has_skipped_parent(nodes, i, settings) || role_is_skip(node.role, settings) { continue }
+        if settings.code && code_like(node) { continue }
+        let from = if anchor > node_start { anchor - node_start } else { 0 }
+        if from >= node.text.len() { continue }
+        let safe_from = if node.text.is_char_boundary(from) { from } else { node.text.floor_char_boundary(from) }
+        let part: view str = node.text[safe_from..]
+        let clean = part.trim()
+        if clean.is_empty() { continue }
+        if clean == last { continue }
+        output.push(clean.clone())
+        last = clean.clone()
+    }
+    std.text.join(output, "\n")
+}
+
+priv fn parse_rate(rate: str) -> Option<f64> {
+    if rate.is_empty() { return .None }
+    let value = std.num.parse_f64(rate) ?? 0.0
+    if value < 0.0 { .None } else { .Some(value) }
+}
+
+priv fn display_scaled(rate: f64) -> str {
+    let value = rate * 1000000.0
+    "${value}"
+}
+
+pub fn cost_for(_id: str, prompt: str, completion: str) -> str {
+    let p = parse_rate(prompt)
+    let c = parse_rate(completion)
+    let pv = p ?? 0.0
+    let cv = c ?? 0.0
+    if pv > 0.0 && cv > 0.0 {
+        let out = "$"
+        out.push(display_scaled(pv))
+        out.push(" / 1M input tokens + $")
+        out.push(display_scaled(cv))
+        out.push(" / 1M output tokens")
+        out
+    } else if pv > 0.0 {
+        let out = "$"
+        out.push(display_scaled(pv))
+        out.push(" / 1M characters")
+        out
+    } else if cv > 0.0 {
+        let out = "$"
+        let value = std.text.with_capacity(32)
+        std.text.push_f64_trimmed(mut value, cv, 12u8)
+        out.push(value)
+        out.push(" / second (est.)")
+        out
+    } else if p.is_some() || c.is_some() {
+        "Free"
+    } else {
+        "not published"
+    }
+}
+
+pub fn playable_format(model: Model) -> str {
+    for format in model.formats {
+        if format == "mp3" || format == "wav" { return format.clone() }
     }
     ""
 }
 
-priv fn string_field(text: str, key: str, from: u64) -> str {
-    let marker = "\"${key}\""
-    let key_pos = find_or(text, marker, from)
-    if key_pos == std.u64.MAX { return "" }
-    let colon = find_or(text, ":", key_pos + marker.len())
-    if colon == std.u64.MAX { return "" }
-    let value = skip_space(text, colon + 1)
-    json_string_at(text, value)
+@derive(std.Json)
+priv struct JsonValueSpec {
+    values: Vec<str> = []
 }
 
-priv fn number_field(text: str, key: str, from: u64) -> str {
-    let marker = "\"${key}\""
-    let key_pos = find_or(text, marker, from)
-    if key_pos == std.u64.MAX { return "" }
-    let colon = find_or(text, ":", key_pos + marker.len())
-    if colon == std.u64.MAX { return "" }
-    let start = skip_space(text, colon + 1)
-    let i = start
-    while i < text.len() {
-        let b = text.byte(i)
-        if b == ',' || b == '}' || b == ']' || b <= ' ' { break }
-        i += 1
+@derive(std.Json)
+priv struct JsonParams {
+    voice: JsonValueSpec = JsonValueSpec {}
+    response_format: JsonValueSpec = JsonValueSpec {}
+}
+
+@derive(std.Json)
+priv struct JsonModality {
+    max_characters: Option<u64> = .None
+    supported_parameters: Option<JsonParams> = .None
+}
+
+@derive(std.Json)
+priv struct JsonEndpoint {
+    provider_name: Option<str> = .None
+    input_modalities: Vec<JsonModality> = []
+    output_modalities: Vec<JsonModality> = []
+}
+
+@derive(std.Json)
+priv struct JsonPricing {
+    prompt: Option<str> = .None
+    completion: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct JsonBenchmark {
+    category: Option<str> = .None
+    elo: Option<u64> = .None
+    rank: Option<u64> = .None
+}
+
+@derive(std.Json)
+priv struct JsonBenchmarks {
+    design_arena: Vec<JsonBenchmark> = []
+}
+
+@derive(std.Json)
+priv struct JsonAudioModel {
+    id: str
+    name: Option<str> = .None
+    description: Option<str> = .None
+    input_modalities: Vec<JsonModality> = []
+    output_modalities: Vec<JsonModality> = []
+    endpoints: Vec<JsonEndpoint> = []
+}
+
+@derive(std.Json)
+priv struct JsonAudioCatalog {
+    data: Vec<JsonAudioModel>
+}
+
+@derive(std.Json)
+priv struct JsonPriceModel {
+    id: str
+    name: Option<str> = .None
+    description: Option<str> = .None
+    provider_name: Option<str> = .None
+    owned_by: Option<str> = .None
+    pricing: Option<JsonPricing> = .None
+    supported_voices: Option<Vec<str>> = .None
+    benchmarks: Option<JsonBenchmarks> = .None
+}
+
+@derive(std.Json)
+priv struct JsonPriceCatalog {
+    data: Vec<JsonPriceModel>
+}
+
+priv fn opt_str(move value: Option<str>) -> str {
+    match value {
+        .Some(text) => text,
+        .None => ""
     }
-    let raw: view str = text[start..i]
-    raw
 }
 
-priv fn array_after(text: str, marker: str, from: u64) -> Vec<str> {
-    let values = []
-    let marker_pos = find_or(text, marker, from)
-    if marker_pos == std.u64.MAX { return values }
-    let open = find_or(text, "[", marker_pos + marker.len())
-    if open == std.u64.MAX { return values }
-    let i = open + 1
-    while i < text.len() {
-        let next = skip_space(text, i)
-        if next >= text.len() || text.byte(next) == ']' { break }
-        if text.byte(next) == '"' {
-            let value = json_string_at(text, next)
-            if !value.is_empty() { values.push(value) }
-            let end = find_or(text, "\"", next + 1)
-            if end == std.u64.MAX { break }
-            i = end + 1
-        } else {
-            let comma = find_or(text, ",", next)
-            if comma == std.u64.MAX { break }
-            i = comma + 1
+priv fn opt_u64(move value: Option<u64>) -> u64 {
+    match value {
+        .Some(number) => number,
+        .None => 0
+    }
+}
+
+priv fn opt_voices(move value: Option<Vec<str>>) -> Vec<str> {
+    match value {
+        .Some(items) => items,
+        .None => []
+    }
+}
+
+priv fn modality_specs(move modality: JsonModality) -> (u64, Vec<str>, Vec<str>) {
+    let JsonModality { max_characters, supported_parameters } = modality
+    let limit = opt_u64(max_characters)
+    let voices: Vec<str> = []
+    let formats: Vec<str> = []
+    match supported_parameters {
+        .Some(params) => {
+            let JsonParams { voice, response_format } = params
+            voices = voice.values
+            formats = response_format.values
         }
+        .None => ()
     }
-    values
+    (limit, voices, formats)
 }
 
-priv fn open_before(text: str, position: u64) -> u64 {
-    if position == 0 { return std.u64.MAX }
-    let i = position
-    while i > 0 {
-        i -= 1
-        if text.byte(i) == '{' { return i }
-    }
-    std.u64.MAX
-}
-
-priv fn matching_close(text: str, open: u64) -> u64 {
-    let depth: i64 = 0
-    let quoted = false
-    let i = open
-    while i < text.len() {
-        let b = text.byte(i)
-        if b == '"' && (i == 0 || text.byte(i - 1) != '\\') {
-            quoted = !quoted
-        }
-        if !quoted {
-            if b == '{' { depth += 1 }
-            if b == '}' {
-                depth -= 1
-                if depth == 0 { return i }
+priv fn quality_from(move benchmarks: Option<JsonBenchmarks>) -> str {
+    let Some(bench) = benchmarks else { return "Not benchmarked" }
+    let speech_found = false
+    let speech_elo: u64 = 0
+    let speech_rank: u64 = 0
+    let audio_found = false
+    let audio_elo: u64 = 0
+    let audio_rank: u64 = 0
+    for entry in move bench.design_arena {
+        let JsonBenchmark { category, elo, rank } = entry
+        let label = opt_str(category)
+        if elo is .Some(value) {
+            if label == "text-to-speech" && !speech_found {
+                speech_found = true
+                speech_elo = value
+                speech_rank = opt_u64(rank)
+            } else if label == "audiorealism" && !audio_found {
+                audio_found = true
+                audio_elo = value
+                audio_rank = opt_u64(rank)
             }
         }
-        i += 1
     }
-    std.u64.MAX
-}
-
-priv fn quality_field(text: str) -> str {
-    let category = find_or(text, "\"category\":\"text-to-speech\"", 0)
-    let chosen = if category == std.u64.MAX {
-        find_or(text, "\"category\":\"audiorealism\"", 0)
-    } else { category }
-    if chosen == std.u64.MAX { return "Not benchmarked" }
-    let elo = number_field(text, "elo", chosen)
-    if elo.is_empty() { return "Not benchmarked" }
-    let rank = number_field(text, "rank", chosen)
-    if rank.is_empty() {
-        "Design Arena Elo ${elo}"
-    } else {
+    let found = false
+    let elo: u64 = 0
+    let rank: u64 = 0
+    if speech_found {
+        found = true
+        elo = speech_elo
+        rank = speech_rank
+    } else if audio_found {
+        found = true
+        elo = audio_elo
+        rank = audio_rank
+    }
+    if !found {
+        "Not benchmarked"
+    } else if rank > 0 {
         "Design Arena Elo ${elo}, rank ${rank}"
-    }
-}
-
-priv fn display_rate(rate: str) -> str {
-    if rate.is_empty() || rate == "0" || rate == "0.0" { return "not published" }
-    let value = (std.num.parse_f64(rate) ?? 0.0) * 1000000.0
-    "${value}"
-}
-
-pub fn cost_for(id: str, prompt: str, completion: str) -> str {
-    let prompt_display = display_rate(prompt)
-    let completion_display = display_rate(completion)
-    if id.contains("gemini") || id.contains("gpt") {
-        if completion_display == "not published" {
-            let out = "$"
-            out.push(prompt_display)
-            out.push(" / 1M input tokens")
-            out
-        } else {
-            let out = "$"
-            out.push(prompt_display)
-            out.push(" / 1M input tokens + $")
-            out.push(completion_display)
-            out.push(" / 1M output tokens")
-            out
-        }
-    } else if id.contains("seed") {
-        let out = "$"
-        if completion_display == "not published" {
-            out.push(prompt_display)
-        } else {
-            out.push(completion_display)
-        }
-        out.push(" / second (est.)")
-        out
-    } else if completion_display == "not published" {
-        let out = "$"
-        out.push(prompt_display)
-        out.push(" / 1M characters")
-        out
     } else {
-        let out = "$"
-        out.push(prompt_display)
-        out.push(" / 1M characters; completion $")
-        out.push(completion_display)
-        out.push(" / model unit")
-        out
+        "Design Arena Elo ${elo}"
     }
 }
 
-priv fn parse_model(text: str) -> Model {
-    let id = string_field(text, "id", 0)
-    let name_raw = string_field(text, "name", 0)
+priv fn audio_model_to_model(move model: JsonAudioModel) -> Model {
+    let JsonAudioModel { id, name, description, input_modalities, output_modalities, endpoints } = model
+    let name_raw = opt_str(name)
     let name = if name_raw.is_empty() { id.clone() } else { name_raw }
-    let description = string_field(text, "description", 0)
-    let provider_raw = string_field(text, "provider_name", 0)
-    let provider = if provider_raw.is_empty() {
-        let owner = string_field(text, "owned_by", 0)
-        if owner.is_empty() { "OpenRouter" } else { owner }
-    } else { provider_raw }
-    let voices = array_after(text, "\"supported_voices\"", 0)
-    let voice_values = if voices.is_empty() { array_after(text, "\"voice\"", 0) } else { voices }
-    let formats = array_after(text, "\"response_format\"", 0)
-    let limit_raw = number_field(text, "max_characters", 0)
-    let limit = if limit_raw.is_empty() { 1800 } else { std.num.parse_u64(limit_raw) ?? 1800 }
-    let prompt = string_field(text, "prompt", 0)
-    let completion = string_field(text, "completion", 0)
+    let description = opt_str(description)
+    let provider = "OpenRouter"
+    let provider_set = false
+    let max_chars: u64 = 0
+    let voices: Vec<str> = []
+    let formats: Vec<str> = []
+    for modality in move input_modalities {
+        let (limit, _, _) = modality_specs(move modality)
+        if max_chars == 0 && limit > 0 { max_chars = limit }
+    }
+    for modality in move output_modalities {
+        let (limit, v, f) = modality_specs(move modality)
+        if max_chars == 0 && limit > 0 { max_chars = limit }
+        if voices.is_empty() && !v.is_empty() { voices = v }
+        if formats.is_empty() && !f.is_empty() { formats = f }
+    }
+    for endpoint in move endpoints {
+        let JsonEndpoint { provider_name, input_modalities, output_modalities } = endpoint
+        let provider_name = opt_str(provider_name)
+        if !provider_set && !provider_name.is_empty() {
+            provider = provider_name
+            provider_set = true
+        }
+        for modality in move input_modalities {
+            let (limit, _, _) = modality_specs(move modality)
+            if max_chars == 0 && limit > 0 { max_chars = limit }
+        }
+        for modality in move output_modalities {
+            let (limit, v, f) = modality_specs(move modality)
+            if max_chars == 0 && limit > 0 { max_chars = limit }
+            if voices.is_empty() && !v.is_empty() { voices = v }
+            if formats.is_empty() && !f.is_empty() { formats = f }
+        }
+    }
+    let limit = if max_chars == 0 { 1800 } else { max_chars }
     Model {
         id,
         name,
         description,
         provider,
-        voices: voice_values,
+        voices,
         formats,
         max_characters: limit,
-        cost: cost_for(id, prompt, completion),
-        quality: quality_field(text)
+        cost: "not published",
+        quality: "Not benchmarked"
     }
 }
 
-priv fn has_model(models: [Model], id: str) -> bool {
-    for model in models {
-        if model.id == id { return true }
+priv fn price_model_to_model(move model: JsonPriceModel) -> Model {
+    let JsonPriceModel { id, name, description, provider_name, owned_by, pricing, supported_voices, benchmarks } = model
+    let name_raw = opt_str(name)
+    let name = if name_raw.is_empty() { id.clone() } else { name_raw }
+    let description = opt_str(description)
+    let provider_name = opt_str(provider_name)
+    let owned_by = opt_str(owned_by)
+    let provider = if !provider_name.is_empty() {
+        provider_name
+    } else if !owned_by.is_empty() {
+        owned_by
+    } else {
+        "OpenRouter"
     }
-    false
+    let prompt: str = ""
+    let completion: str = ""
+    match pricing {
+        .Some(value) => {
+            let JsonPricing { prompt: p, completion: c } = value
+            prompt = opt_str(p)
+            completion = opt_str(c)
+        }
+        .None => ()
+    }
+    let cost = cost_for(id, prompt, completion)
+    Model {
+        id,
+        name,
+        description,
+        provider,
+        voices: opt_voices(supported_voices),
+        formats: [],
+        max_characters: 1800,
+        cost,
+        quality: quality_from(benchmarks)
+    }
+}
+
+priv fn decode_audio_models(body: str) -> Option<Vec<Model>> {
+    let decoded = try { std.json.decode<JsonAudioCatalog>(body)? } catch { std.json.Bad { .. } => return .None }
+    let has_audio = false
+    let models: Vec<Model> = []
+    for item in move decoded.data {
+        if !item.output_modalities.is_empty() || !item.input_modalities.is_empty() || !item.endpoints.is_empty() {
+            has_audio = true
+        }
+        models.push(audio_model_to_model(move item))
+    }
+    if has_audio { .Some(models) } else { .None }
+}
+
+priv fn decode_single_price_model(body: str) -> Vec<Model> {
+    let single = try { std.json.decode<JsonPriceModel>(body)? } catch { std.json.Bad { .. } => return [] }
+    let models: Vec<Model> = []
+    models.push(price_model_to_model(move single))
+    models
+}
+
+priv fn decode_pricing_models(body: str) -> Vec<Model> {
+    let decoded = try { std.json.decode<JsonPriceCatalog>(body)? } catch { std.json.Bad { .. } => return decode_single_price_model(body) }
+    let models: Vec<Model> = []
+    for item in move decoded.data {
+        models.push(price_model_to_model(move item))
+    }
+    models
 }
 
 pub fn parse_models(body: str) -> Vec<Model> {
-    let models = []
-    let at: u64 = 0
-    while at < body.len() {
-        let id_pos = find_or(body, "\"id\"", at)
-        if id_pos == std.u64.MAX { break }
-        let open = open_before(body, id_pos)
-        if open == std.u64.MAX { break }
-        let close = matching_close(body, open)
-        if close == std.u64.MAX { break }
-        let object: view str = body[open..close + 1]
-        let model = parse_model(object)
-        if !model.id.is_empty() && !has_model(models.view_of(), model.id) {
-            models.push(model)
-        }
-        at = close + 1
+    match decode_audio_models(body) {
+        .Some(models) => models,
+        .None => decode_pricing_models(body)
     }
-    models
 }
 
 pub fn merge_catalog(audio: Vec<Model>, move pricing: Vec<Model>) -> Vec<Model> {
@@ -335,122 +611,88 @@ pub fn model_voice(model: Model, index: u64) -> str {
     voice
 }
 
-priv fn role_is_skip(role: AxRole, settings: SkipSettings) -> bool {
-    match role {
-        .Table | .Grid | .Row | .Cell => settings.tables
-        .Footer | .Header => settings.footers
-        .Navigation | .Sidebar | .Menu | .Toolbar => settings.navigation
-        .Code => settings.code
-        _ => false
-    }
-}
-
-priv fn has_skipped_parent(nodes: [AxNode], index: u64, settings: SkipSettings) -> bool {
-    let current = nodes[index].parent
-    while current != std.u64.MAX {
-        if role_is_skip(nodes[current].role, settings) { return true }
-        let next = nodes[current].parent
-        if next == current { break }
-        current = next
-    }
-    false
-}
-
-priv fn code_like(node: AxNode) -> bool {
-    if node.monospaced || node.dom_hint.contains("code") || node.dom_hint.contains("highlight") { return true }
-    let signals: u64 = 0
-    if node.text.contains("{") { signals += 1 }
-    if node.text.contains("=>") { signals += 1 }
-    if node.text.contains("function ") || node.text.contains("def ") || node.text.contains("const ") { signals += 1 }
-    if node.text.contains(";") && node.text.contains("(") { signals += 1 }
-    signals >= 2
-}
-
-priv fn text_role(role: AxRole) -> bool {
-    match role {
-        .Paragraph | .Heading | .StaticText | .Link | .TextField => true
-        _ => false
-    }
-}
-
-priv fn extract_continuation(nodes: Vec<AxNode>, selected_index: u64, settings: SkipSettings) -> str {
-    let view = nodes.view_of()
-    let output: Vec<str> = []
-    let last: str = ""
-    let start = if selected_index + 1 < view.len() { selected_index + 1 } else { view.len() }
-    for i in start..view.len() {
-        let node = view[i]
-        if node.hidden || node.offscreen || !text_role(node.role) { continue }
-        if has_skipped_parent(view, i, settings) || role_is_skip(node.role, settings) { continue }
-        if settings.code && code_like(node) { continue }
-        if node.text.is_empty() || node.text == last { continue }
-        output.push(node.text.clone())
-        last = node.text.clone()
-    }
-    std.text.join(output, "\n")
-}
-
-priv fn continuation_line_skip(line: str, settings: SkipSettings) -> bool {
-    if settings.code {
-        let signals: u64 = 0
-        if line.contains("{") { signals += 1 }
-        if line.contains("=>") { signals += 1 }
-        if line.contains("function ") || line.contains("def ") || line.contains("const ") { signals += 1 }
-        if signals >= 2 { return true }
-    }
-    if settings.navigation && (line.starts_with("Home") || line.starts_with("Search") || line.starts_with("Menu")) { return true }
-    false
-}
-
-pub fn continuation_after(document: str, selected: str) -> str {
-    if document.is_empty() || selected.is_empty() { return "" }
-    let position = find_or(document, selected, 0)
-    if position == std.u64.MAX { return "" }
-    let start = position + selected.len()
-    if start >= document.len() { return "" }
-    let tail: view str = document[start..]
-    tail.to_owned()
-}
-
-pub fn filter_continuation(text: str, settings: SkipSettings) -> str {
-    let kept: Vec<str> = []
-    for line in text.lines() {
-        let clean = line.trim()
-        if clean.is_empty() || continuation_line_skip(clean, settings) { continue }
-        kept.push(clean)
-    }
-    std.text.join(kept, "\n")
+priv fn grapheme_floor(text: str, at: u64) -> u64 {
+    if at == 0 || at >= text.len() { return at }
+    if !text.is_char_boundary(at) { return text.floor_char_boundary(at) }
+    let prev = std.text.prev_grapheme(text, at)
+    if std.text.next_grapheme(text, prev) != at { return prev }
+    at
 }
 
 pub fn chunk_text(text: str, max_characters: u64) -> Vec<str> {
-    let chunks = []
+    let chunks: Vec<str> = []
     if text.is_empty() { return chunks }
     let limit = if max_characters == 0 { 1800 } else { max_characters }
+    let total = text.len()
     let start: u64 = 0
-    while start < text.len() {
-        let end = std.num.min(start + limit, text.len())
-        let cut = end
-        if end < text.len() {
-            while cut > start {
-                let b = text.byte(cut - 1)
-                if b == '.' || b == '!' || b == '?' || b == '\n' || b == ' ' { break }
-                cut -= 1
-            }
-            if cut == start { cut = end }
+    while start < total {
+        while start < total {
+            let d = std.text.decode_char(text, start)
+            if !std.text.is_whitespace(d.c) { break }
+            start += d.len
         }
+        if start >= total { break }
+        let i = start
+        let count: u64 = 0
+        let last_break: u64 = 0
+        while i < total && count < limit {
+            let d = std.text.decode_char(text, i)
+            i += d.len
+            count += 1
+            let c = d.c
+            if c == '.' || c == '!' || c == '?' || c == '\n' || c == ' ' || c == '\t' || c == ',' || c == ';' || c == ':' {
+                last_break = i
+            }
+        }
+        if i >= total {
+            let piece: view str = text[start..total]
+            let clean = piece.trim()
+            if !clean.is_empty() { chunks.push(clean.clone()) }
+            break
+        }
+        let candidate = if last_break > start { last_break } else { i }
+        let snapped = grapheme_floor(text, candidate)
+        let cut = if snapped > start { snapped } else { i }
         let piece: view str = text[start..cut]
         let clean = piece.trim()
-        if !clean.is_empty() { chunks.push(clean) }
+        if !clean.is_empty() { chunks.push(clean.clone()) }
         start = cut
-        while start < text.len() && (text.byte(start) == ' ' || text.byte(start) == '\n' || text.byte(start) == '\t') {
-            start += 1
-        }
     }
     chunks
 }
 
 priv fn escape_json(text: str) -> str {
-    text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
+    let out = std.bytes.Bytes.with_capacity(text.len() + text.len() / 8 + 16)
+    let hex = "0123456789abcdef"
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '"' {
+            out.push_str("\\\"")
+        } else if b == 8u8 {
+            out.push_str("\\b")
+        } else if b == 12u8 {
+            out.push_str("\\f")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            let hi = (b >> 4) & 15u8
+            let lo = b & 15u8
+            out.push_byte(hex.byte(hi.to_u64()))
+            out.push_byte(hex.byte(lo.to_u64()))
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
 }
 
 pub struct SpeechRequest {

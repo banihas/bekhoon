@@ -32,27 +32,96 @@ pub struct State {
     models: Vec<Model>
     selected_model: u64
     selected_voice: str
+    catalog_audio_req: u64 = 0
+    catalog_pricing_req: u64 = 0
+    catalog_audio_body: str = ""
+    catalog_pricing_body: str = ""
+    catalog_audio_done: bool = false
+    catalog_pricing_done: bool = false
+    catalog_pending: bool = false
+    catalog_initial: bool = false
+    reading: bool = false
+    preview: bool = false
+    chunks: Vec<str> = []
+    chunk_index: u64 = 0
+    selection_chunks: u64 = 0
+    synth_req: u64 = 0
+    awaiting_audio: bool = false
+    finish_status: str = ""
+    read_model: str = ""
+    read_voice: str = ""
+    read_format: str = ""
+    read_omit_voice: bool = false
 }
 
-priv fn catalog(key: str) -> Vec<Model> needs { Mac } {
-    let audio_body = remote_json("/audio/speech/models", key)
-    let pricing_body = remote_json("/models?output_modalities=speech", key)
-    if audio_body.is_empty() {
-        parse_models(pricing_body)
+priv fn start_catalog(mut s: State, initial: bool) needs { Mac } {
+    s.catalog_audio_body = ""
+    s.catalog_pricing_body = ""
+    s.catalog_audio_done = false
+    s.catalog_pricing_done = false
+    s.catalog_pending = true
+    s.catalog_initial = initial
+    s.catalog_audio_req = fetch_start("/audio/speech/models", s.api_key, 0u64)
+    if s.catalog_audio_req == 0u64 { s.catalog_audio_done = true }
+    s.catalog_pricing_req = fetch_start("/models?output_modalities=speech", s.api_key, 0u64)
+    if s.catalog_pricing_req == 0u64 { s.catalog_pricing_done = true }
+    if !initial { s.status = "Refreshing models..." }
+    maybe_finish_catalog(mut s)
+}
+
+priv fn maybe_finish_catalog(mut s: State) needs { Mac } {
+    if !s.catalog_pending || !s.catalog_audio_done || !s.catalog_pricing_done { return }
+    s.catalog_pending = false
+    let audio = s.catalog_audio_body.clone()
+    let pricing = s.catalog_pricing_body.clone()
+    let models = if audio.is_empty() {
+        parse_models(pricing)
     } else {
-        merge_catalog(parse_models(audio_body), parse_models(pricing_body))
+        merge_catalog(parse_models(audio), parse_models(pricing))
+    }
+    s.models = models
+    if s.models.is_empty() {
+        s.selected_model = 0
+        s.selected_voice = "default"
+        if !s.reading {
+            if s.catalog_initial {
+                if s.status != "Accessibility permission needed" && s.status != "No OpenRouter API key configured" {
+                    s.status = "No speech models available; press Refresh"
+                }
+            } else {
+                s.status = "Catalog refresh failed"
+            }
+        }
+    } else {
+        if s.catalog_initial {
+            let saved_model = preference_text("model")
+            s.selected_model = model_index(s.models.view_of(), saved_model)
+            let saved_voice = preference_text("voice")
+            s.selected_voice = if saved_voice.is_empty() {
+                model_voice(s.models[s.selected_model], 0)
+            } else {
+                saved_voice
+            }
+        } else {
+            s.selected_model = 0
+            s.selected_voice = model_voice(s.models[0], 0)
+        }
+        if !s.reading {
+            if !s.permission {
+                s.status = "Accessibility permission needed"
+            } else if s.api_key.is_empty() {
+                s.status = "No OpenRouter API key configured"
+            } else if s.catalog_initial {
+                s.status = "Ready"
+            } else {
+                s.status = "Catalog refreshed"
+            }
+        }
     }
 }
 
 priv fn initial_state() -> State needs { Mac } {
     let key = stored_key()
-    let models = catalog(key)
-    let saved_model = preference_text("model")
-    let selected_model = model_index(models.view_of(), saved_model)
-    let saved_voice = preference_text("voice")
-    let voice = if saved_voice.is_empty() {
-        if models.is_empty() { "default" } else { model_voice(models[selected_model], 0) }
-    } else { saved_voice }
     Mac.register_monitors()
     let permission = Mac.permission() != 0
     let status = if !permission {
@@ -60,9 +129,9 @@ priv fn initial_state() -> State needs { Mac } {
     } else if key.is_empty() {
         "No OpenRouter API key configured"
     } else {
-        "Ready"
+        "Loading models..."
     }
-    State {
+    let s = State {
         auto_read: preference_bool("auto_read", true),
         continue_reading: preference_bool("continue_reading", true),
         skip: SkipSettings {
@@ -76,135 +145,285 @@ priv fn initial_state() -> State needs { Mac } {
         api_key_input: "",
         status,
         source: "No selection yet",
-        models,
-        selected_model,
-        selected_voice: voice
+        models: [],
+        selected_model: 0,
+        selected_voice: "default"
+    }
+    start_catalog(mut s, true)
+    s
+}
+
+priv fn refresh_permission(mut s: State) needs { Mac } {
+    let permission = Mac.permission() != 0
+    if permission == s.permission { return }
+    s.permission = permission
+    if s.reading { return }
+    if !permission {
+        s.status = "Accessibility permission needed"
+    } else if s.status == "Accessibility permission needed" {
+        if s.api_key.is_empty() {
+            s.status = "No OpenRouter API key configured"
+        } else if s.catalog_pending {
+            s.status = "Loading models..."
+        } else if s.models.is_empty() {
+            s.status = "No speech models available; press Refresh"
+        } else {
+            s.status = "Ready"
+        }
+    }
+}
+
+priv fn stop_active(mut s: State, status: str) needs { Mac } {
+    Mac.stop_audio()
+    s.synth_req = 0
+    s.reading = false
+    s.awaiting_audio = false
+    s.preview = false
+    s.chunks.clear()
+    s.chunk_index = 0
+    s.selection_chunks = 0
+    s.finish_status = ""
+    s.status = status.clone()
+}
+
+priv fn fail_reading(mut s: State, status: str) needs { Mac } {
+    Mac.stop_audio()
+    s.synth_req = 0
+    s.reading = false
+    s.awaiting_audio = false
+    s.preview = false
+    s.chunks.clear()
+    s.chunk_index = 0
+    s.selection_chunks = 0
+    s.finish_status = ""
+    s.status = status.clone()
+}
+
+priv fn start_next_chunk(mut s: State) needs { Mac } {
+    if s.chunk_index >= s.chunks.len() {
+        let final_status = if s.finish_status.is_empty() { "Finished reading" } else { s.finish_status.clone() }
+        s.reading = false
+        s.awaiting_audio = false
+        s.synth_req = 0
+        s.preview = false
+        s.chunks.clear()
+        s.chunk_index = 0
+        s.selection_chunks = 0
+        s.finish_status = ""
+        s.status = final_status
+        return
+    }
+    let chunk = s.chunks[s.chunk_index].clone()
+    let payload = speech_payload(SpeechRequest {
+        model: s.read_model.clone(),
+        input: chunk,
+        voice: s.read_voice.clone(),
+        response_format: s.read_format.clone(),
+        omit_voice: s.read_omit_voice
+    })
+    let id = synthesize_start(payload, s.api_key, 1u64)
+    if id == 0 {
+        let failure = if s.preview || s.chunk_index < s.selection_chunks {
+            "OpenRouter synthesis failed (check key, model, or network)"
+        } else {
+            "OpenRouter continuation synthesis failed"
+        }
+        fail_reading(mut s, failure)
+        return
+    }
+    s.synth_req = id
+    s.awaiting_audio = false
+    s.status = if s.preview { "Preparing preview..." } else { "Synthesizing..." }
+}
+
+priv fn start_chunks(mut s: State, move chunks: Vec<str>, selection_count: u64, preview: bool, finish_status: str, format: str) needs { Mac } {
+    Mac.stop_audio()
+    s.synth_req = 0
+    s.awaiting_audio = false
+    s.chunks = move chunks
+    s.chunk_index = 0
+    s.selection_chunks = selection_count
+    s.preview = preview
+    s.finish_status = finish_status.clone()
+    let model = s.models[s.selected_model]
+    s.read_model = model.id.clone()
+    s.read_voice = s.selected_voice.clone()
+    s.read_omit_voice = model.voices.is_empty()
+    s.read_format = format.clone()
+    if s.chunks.is_empty() {
+        s.reading = false
+        s.preview = false
+        s.status = if s.finish_status.is_empty() { "Finished reading" } else { s.finish_status.clone() }
+        s.finish_status = ""
+        return
+    }
+    s.reading = true
+    start_next_chunk(mut s)
+}
+
+priv fn start_preview(mut s: State) needs { Mac } {
+    if s.api_key.is_empty() {
+        s.status = "Add an OpenRouter API key in Settings"
+        return
+    }
+    if s.models.is_empty() {
+        s.status = if s.catalog_pending { "Loading models..." } else { "No speech models available; press Refresh" }
+        return
+    }
+    let model = s.models[s.selected_model]
+    let format = playable_format(model)
+    if format.is_empty() {
+        s.status = "This model has no playable mp3/wav output"
+        return
+    }
+    let chunks: Vec<str> = []
+    chunks.push("Hello — this is a preview of this voice reading aloud for Bekhoon.")
+    start_chunks(mut s, move chunks, 1u64, true, "Preview finished", format)
+}
+
+priv fn start_selection(mut s: State) needs { Mac } {
+    let permission = Mac.permission() != 0
+    s.permission = permission
+    if !permission {
+        s.status = "Accessibility permission needed"
+        return
+    }
+    if s.api_key.is_empty() {
+        s.status = "Add an OpenRouter API key in Settings"
+        return
+    }
+    if s.models.is_empty() {
+        s.status = if s.catalog_pending { "Loading models..." } else { "No speech models available; press Refresh" }
+        return
+    }
+    let model = s.models[s.selected_model]
+    let format = playable_format(model)
+    if format.is_empty() {
+        s.status = "This model has no playable mp3/wav output"
+        return
+    }
+    let selected = bridge_text(1)
+    if selected.trim().is_empty() {
+        s.status = "No selected text found"
+        return
+    }
+    let limit = model.max_characters
+    let chunks = chunk_text(selected, limit)
+    if chunks.is_empty() {
+        s.status = "No selected text found"
+        return
+    }
+    let selection_count = chunks.len()
+    let finish = "Finished reading"
+    if !s.continue_reading {
+        finish = "Finished selected text"
+    } else {
+        let packet = bridge_text(2)
+        let doc = parse_document(packet)
+        if document_text_empty(doc) {
+            finish = "Couldn't read the rest of the page"
+        } else {
+            let tail = continuation_from_document(doc, selected, s.skip)
+            if tail.is_empty() {
+                finish = "Finished selected text; no following page text"
+            } else {
+                let more = chunk_text(tail, limit)
+                for chunk in move more {
+                    chunks.push(chunk)
+                }
+                finish = "Finished reading"
+            }
+        }
+    }
+    start_chunks(mut s, move chunks, selection_count, false, finish, format)
+}
+
+priv fn handle_synth_result(mut s: State, status: i64, len: u64) needs { Mac } {
+    let active_preview = s.preview
+    let in_selection = s.chunk_index < s.selection_chunks
+    let format = s.read_format.clone()
+    s.synth_req = 0
+    if status != 0 || len == 0 {
+        Mac.drop_result()
+        let failure = if active_preview || in_selection {
+            "OpenRouter synthesis failed (check key, model, or network)"
+        } else {
+            "OpenRouter continuation synthesis failed"
+        }
+        fail_reading(mut s, failure)
+        return
+    }
+    let buffer = Vec.filled<u8>(len, 0)
+    let n = Mac.take_result(mut buffer.items.slice_mut(0, len))
+    if n <= 0 {
+        fail_reading(mut s, "Audio playback failed")
+        return
+    }
+    buffer.truncate(n.to_u64())
+    if !play_audio(buffer.view_of(), format) {
+        fail_reading(mut s, "Audio playback failed")
+        return
+    }
+    s.awaiting_audio = true
+    s.source = if s.preview { "Voice preview" } else { "Current selection" }
+    s.status = if s.preview { "Preview playing" } else { "Reading" }
+}
+
+priv fn poll_completions(mut s: State) needs { Mac } {
+    let meta = Vec.filled<i64>(4, 0)
+    loop {
+        let ready = Mac.peek_result(mut meta.items.slice_mut(0, 4))
+        if ready == 0 { break }
+        let id_i = meta[0]
+        let kind_i = meta[1]
+        let status_i = meta[2]
+        let len_i = meta[3]
+        let id = if id_i > 0 { id_i.to_u64() } else { 0u64 }
+        let len = if len_i > 0 { len_i.to_u64() } else { 0u64 }
+        if kind_i == 0 && (id == s.catalog_audio_req || id == s.catalog_pricing_req) {
+            if len > 0 && status_i == 0 {
+                let buffer = Vec.filled<u8>(len, 0)
+                let n = Mac.take_result(mut buffer.items.slice_mut(0, len))
+                let body = if n > 0 {
+                    buffer.truncate(n.to_u64())
+                    buffer.to_str() ?? ""
+                } else {
+                    ""
+                }
+                if id == s.catalog_audio_req {
+                    s.catalog_audio_body = body
+                    s.catalog_audio_done = true
+                } else {
+                    s.catalog_pricing_body = body
+                    s.catalog_pricing_done = true
+                }
+            } else {
+                Mac.drop_result()
+                if id == s.catalog_audio_req {
+                    s.catalog_audio_done = true
+                } else {
+                    s.catalog_pricing_done = true
+                }
+            }
+            maybe_finish_catalog(mut s)
+        } else if kind_i == 1 && s.reading && s.synth_req != 0 && id == s.synth_req {
+            handle_synth_result(mut s, status_i, len)
+        } else {
+            Mac.drop_result()
+        }
     }
 }
 
 priv fn selected_format(model: Model) -> str {
-    for format in model.formats {
-        if format == "mp3" || format == "wav" { return format.clone() }
-    }
-    "mp3"
+    playable_format(model)
 }
 
-priv fn persist_key(key: str) needs { Mac } {
-    if key.is_empty() {
-        Mac.clear_key()
-    } else {
-        let bytes = std.bytes.of_str(key)
-        let _ = Mac.write_key(bytes.view_of())
-    }
-}
-
-priv fn play_text(mut s: State, text: str, preview: bool) -> State needs { Mac } {
-    if text.is_empty() {
-        s.status = "No selected text found"
-        return s.clone()
-    }
-    if s.api_key.is_empty() {
-        s.status = "Add an OpenRouter API key in Settings"
-        return s.clone()
-    }
-    if !s.permission {
-        s.status = "Accessibility permission needed"
-        return s.clone()
-    }
-    if s.models.is_empty() {
-        s.status = "No speech models available; press Refresh"
-        return s.clone()
-    }
-    let model = s.models[s.selected_model]
-    let format = selected_format(model)
-    let payload = speech_payload(SpeechRequest {
-        model: model.id.clone(),
-        input: text.clone(),
-        voice: s.selected_voice.clone(),
-        response_format: format.clone(),
-        omit_voice: model.voices.is_empty()
-    })
-    if speak_payload(payload, s.api_key, format) {
-        s.source = if preview { "Voice preview" } else { "Current selection" }
-        s.status = if preview { "Preview playing" } else { "Reading" }
-    } else {
-        s.status = "OpenRouter synthesis failed (check key, model, or network)"
-    }
-    s.clone()
-}
-
-priv fn read_selection(mut s: State) -> State needs { Mac } {
-    let selected = bridge_text(1)
-    if selected.is_empty() {
-        s.status = "No selected text found"
-        return s.clone()
-    }
-    if s.api_key.is_empty() {
-        s.status = "Add an OpenRouter API key in Settings"
-        return s.clone()
-    }
-    if !s.permission {
-        s.status = "Accessibility permission needed"
-        return s.clone()
-    }
-    if s.models.is_empty() {
-        s.status = "No speech models available; press Refresh"
-        return s.clone()
-    }
-    let _ = play_text(mut s, selected, false)
-    Mac.wait_audio()
-    if Mac.poll_trigger() != 0 {
-        s.status = "Stopped"
-        return s.clone()
-    }
-    if !s.continue_reading {
-        s.status = "Finished selected text"
-        return s.clone()
-    }
-    let document = bridge_text(2)
-    if document.is_empty() {
-        s.status = "Couldn't read the rest of the page"
-        return s.clone()
-    }
-    let tail = continuation_after(document, selected)
-    if tail.is_empty() {
-        s.status = "Finished selected text; no following page text"
-        return s.clone()
-    }
-    let filtered = filter_continuation(tail, s.skip)
-    let chunks = chunk_text(filtered, s.models[s.selected_model].max_characters)
-    let model = s.models[s.selected_model]
-    let format = selected_format(model)
-    for chunk in chunks {
-        let payload = speech_payload(SpeechRequest {
-            model: model.id.clone(),
-            input: chunk.clone(),
-            voice: s.selected_voice.clone(),
-            response_format: format.clone(),
-            omit_voice: model.voices.is_empty()
-        })
-        if !speak_payload(payload, s.api_key, format) {
-            s.status = "OpenRouter continuation synthesis failed"
-            return s.clone()
-        }
-        Mac.wait_audio()
-        if Mac.poll_trigger() != 0 {
-            s.status = "Stopped"
-            return s.clone()
-        }
-    }
-    s.status = "Finished reading"
-    s.clone()
-}
-
-priv fn refresh(mut s: State) -> State needs { Mac } {
-    let key = s.api_key.clone()
-    s.models = catalog(key)
-    s.selected_model = 0
-    s.selected_voice = if s.models.is_empty() { "default" } else { model_voice(s.models[0], 0) }
-    s.status = if s.models.is_empty() { "Catalog refresh failed" } else { "Catalog refreshed" }
-    s.clone()
-}
+priv fn toggle_auto(_value: bool) -> Msg { Msg.ToggleAuto }
+priv fn toggle_continue(_value: bool) -> Msg { Msg.ToggleContinue }
+priv fn toggle_tables(_value: bool) -> Msg { Msg.ToggleTables }
+priv fn toggle_footers(_value: bool) -> Msg { Msg.ToggleFooters }
+priv fn toggle_code(_value: bool) -> Msg { Msg.ToggleCode }
+priv fn toggle_navigation(_value: bool) -> Msg { Msg.ToggleNavigation }
 
 @derive(Copy)
 priv struct UiTheme {
@@ -255,19 +474,12 @@ priv fn ui_theme(mut v: ui.View<Msg>) -> UiTheme {
     UiTheme { canvas: canvas_style, panel: panel_style, panel_subtle: subtle_style, primary: primary_style, secondary: secondary_style, toggle_on: toggle_on_style, toggle_off: toggle_off_style, selected: selected_style, field: field_style, title: title_style, body: body_style, muted: muted_style, eyebrow: eyebrow_style, status: status_style, warning: warning_style }
 }
 
-priv fn toggle_auto(_value: bool) -> Msg { Msg.ToggleAuto }
-priv fn toggle_continue(_value: bool) -> Msg { Msg.ToggleContinue }
-priv fn toggle_tables(_value: bool) -> Msg { Msg.ToggleTables }
-priv fn toggle_footers(_value: bool) -> Msg { Msg.ToggleFooters }
-priv fn toggle_code(_value: bool) -> Msg { Msg.ToggleCode }
-priv fn toggle_navigation(_value: bool) -> Msg { Msg.ToggleNavigation }
-
 fn draw(s: State, mut v: ui.View<Msg>) {
     let t = ui_theme(mut v)
     v.scroll("main", ui.Box { h: .Fill, style: t.canvas }) { mut v =>
         v.col("root", ui.Box { gap: 10.0, pad: ui.Insets { left: 14.0, top: 32.0, right: 14.0, bottom: 12.0 }, style: t.canvas }) { mut v =>
             v.key(.Char { ch: 'r' }, ui.Mods { cmd: true, opt: true }, Msg.Read)
-            v.key(.F { n: 12 }, ui.Mods {}, Msg.Tick)
+            v.key(.Hotkey { id: 1u32 }, ui.Mods {}, Msg.Read)
             v.row("header", ui.Box { gap: 12.0 }) { mut v =>
                 v.col("brand", ui.Box { gap: 2.0 }) { mut v =>
                     v.label_styled("BEKHOON", t.eyebrow)
@@ -324,12 +536,14 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                     v.label_styled("VOICE MODEL", t.eyebrow)
                     v.label_styled("Choose how Bekhoon sounds", t.title)
                     if s.models.is_empty() {
-                        v.label_styled("No catalog loaded. Refresh to retry public metadata.", t.muted)
+                        v.label_styled(if s.catalog_pending { "Loading OpenRouter models..." } else { "No catalog loaded. Refresh to retry public metadata." }, t.muted)
                     } else {
                         v.scroll("model-options", ui.Box { h: .Fixed { pt: 100.0 } }) { mut v =>
                             v.col("model-list", ui.Box { gap: 4.0 }) { mut v =>
                                 for i in 0..s.models.len() {
-                                    v.button_styled("model-${i}", if i == s.selected_model { "✓  ${s.models[i].name}" } else { s.models[i].name }, if i == s.selected_model { t.selected } else { t.secondary }, Msg.SelectModel(i))
+                                    let playable = !playable_format(s.models[i]).is_empty()
+                                    let base = if playable { s.models[i].name } else { "${s.models[i].name}  ·  preview unavailable" }
+                                    v.button_styled("model-${i}", if i == s.selected_model { "✓  ${base}" } else { base }, if i == s.selected_model { t.selected } else { t.secondary }, Msg.SelectModel(i))
                                 }
                             }
                         }
@@ -338,6 +552,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
             }
             if !s.models.is_empty() {
                 let model = s.models[s.selected_model]
+                let format = playable_format(model)
                 v.col("details", ui.Box { gap: 8.0, style: t.panel }) { mut v =>
                     v.label_styled(model.name, t.title)
                     v.label_styled(model.id, t.muted)
@@ -365,7 +580,11 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                             }
                         }
                     }
-                    v.button_styled("preview", "▷  Preview selected voice", t.primary, Msg.Preview)
+                    if format.is_empty() {
+                        v.label_styled("Preview unavailable: no mp3/wav output is published for this model.", t.muted)
+                    } else {
+                        v.button_styled("preview", "▷  Preview selected voice", t.primary, Msg.Preview)
+                    }
                     v.label_styled("mp3/wav preferred · PCM-only models are marked non-previewable", t.muted)
                     v.label_styled("Privacy: selected and continuation text is sent to OpenRouter for synthesis; it is not stored locally.", t.muted)
                 }
@@ -401,22 +620,21 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Mac 
             save_preference_bool("skip_navigation", s.skip.navigation)
         }
         Msg.Read => {
-            if Mac.audio_playing() != 0 {
-                Mac.stop_audio()
-                s.status = "Stopped"
+            if s.reading || Mac.audio_playing() != 0 {
+                stop_active(mut s, "Stopped")
             } else {
-                let _ = read_selection(mut s)
+                start_selection(mut s)
             }
         }
         Msg.Stop => {
-            Mac.stop_audio()
-            s.status = "Ready"
+            stop_active(mut s, "Ready")
         }
         Msg.Preview => {
-            let sample = "Hello — this is a preview of this voice reading aloud for Bekhoon."
-            let _ = play_text(mut s, sample, true)
+            start_preview(mut s)
         }
-        Msg.Refresh => { let _ = refresh(mut s) }
+        Msg.Refresh => {
+            start_catalog(mut s, false)
+        }
         Msg.OpenPermission => Mac.open_privacy_settings()
         Msg.SelectModel(index) => {
             if index < s.models.len() {
@@ -437,32 +655,97 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Mac 
         Msg.SaveKey => {
             if s.api_key_input.is_empty() {
                 s.status = if s.api_key.is_empty() { "Enter an OpenRouter API key" } else { "Enter a replacement or press Clear" }
-            } else {
-                persist_key(s.api_key_input)
+            } else if persist_key(s.api_key_input) {
                 s.api_key = s.api_key_input
                 s.api_key_input = ""
                 s.status = "API key saved"
+            } else {
+                s.status = "Couldn't save API key to Keychain"
             }
         }
         Msg.ClearKey => {
-            persist_key("")
-            s.api_key = ""
-            s.api_key_input = ""
-            s.status = "API key cleared"
-        }
-        Msg.Tick => {
-            let trigger = Mac.poll_trigger()
-            if trigger != 0 && s.auto_read {
-                let _ = read_selection(mut s)
+            if persist_key("") {
+                s.api_key = ""
+                s.api_key_input = ""
+                s.status = "API key cleared"
+            } else {
+                s.status = "Couldn't clear API key from Keychain"
             }
         }
+        Msg.Tick => {
+            refresh_permission(mut s)
+            poll_completions(mut s)
+            let trigger = Mac.poll_trigger()
+            if trigger != 0 && s.auto_read {
+                stop_active(mut s, "")
+                start_selection(mut s)
+            }
+            if s.reading && s.awaiting_audio && Mac.audio_playing() == 0 {
+                s.awaiting_audio = false
+                s.chunk_index += 1
+                start_next_chunk(mut s)
+            }
+            cmds.after(std.time.millis(100), Msg.Tick)
+        }
     }
-    cmds.after(std.time.millis(250), Msg.Tick)
 }
 
 pub fn main() -> u8 {
     provide { Mac, ui.WindowHost } {
+        let r = ui.app.Runner.open<ui.app.Main, Msg>()
+        defer r.close()
         let state = initial_state()
-        ui.app.run("Bekhoon", 760.0, 820.0, state, draw, { mut state, move msg, mut cmds => update(mut state, move msg, mut cmds) })
+        let opened = false
+        let clean = true
+        defer { if !clean { r.abort_turn() } }
+        while !r.should_exit() {
+            clean = false
+            r.sh.clear()
+            r.sh.window(ui.app.MAIN, "Bekhoon", 760.0, 820.0)
+            r.reconcile_windows()
+            if !opened {
+                if !r.is_open(ui.app.MAIN) { clean = true; return 2u8 }
+                opened = true
+                let _ = r.with_window(ui.app.MAIN, { mut sh =>
+                    let _ = sh.register_hotkey(1u32, 15u32, ui.Mods { cmd: true, opt: true })
+                })
+                let _ = r.send(mut state, ui.app.MAIN, Msg.Tick, { mut s, move msg, mut cmds => update(mut s, move msg, mut cmds) })
+            }
+            let pump = r.begin_pre_shell()
+            loop {
+                match move pump {
+                    .Done => {
+                        if r.is_post_route() { break }
+                        if r.check_quit_after_step() { clean = true; return 0u8 }
+                        let qp = r.maybe_queue_quit()
+                        if !(qp is .Done) {
+                            pump = move qp
+                            continue
+                        }
+                        r.reconcile_wakes()
+                        r.begin_post_route()
+                        pump = r.poll_and_begin_route()
+                    }
+                    .Draw { slot } => {
+                        let leased = r.take_slot(slot)
+                        if move leased is .Some(lw) {
+                            defer r.restore_slot(slot, move lw)
+                            draw(state, mut lw.session.scene.draft)
+                        }
+                        pump = r.after_draw()
+                    }
+                    .On { slot, msg } => {
+                        let sink = r.begin_on_any(slot)
+                        update(mut state, move msg, mut sink)
+                        pump = r.end_on_any(slot, move sink)
+                    }
+                    .ShellChange { .. } => {
+                        pump = .Done
+                    }
+                }
+            }
+            clean = true
+        }
+        0u8
     }
 }
