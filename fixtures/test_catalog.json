@@ -1,0 +1,1 @@
+{"data":[{"id":"demo/voice","name":"Demo Voice","description":"Fixture speech model","supported_voices":["alloy","nova"],"output_modalities":[{"supported_parameters":{"voice":{"values":["alloy","nova"]},"response_format":{"values":["mp3","wav"]}},"max_characters":4000}]}]}

@@ -1,0 +1,108 @@
+namespace bekhoon
+
+test "catalog parser reads saved endpoint fixtures" {
+    provide { std.sys.Host } {
+        let audio = std.sys.Fs.read_text("fixtures/test_catalog.json")?
+        let pricing = std.sys.Fs.read_text("fixtures/test_pricing.json")?
+        let audio_models = parse_models(audio)
+        let pricing_models = parse_models(pricing)
+        assert audio_models.len() == 1
+        assert audio_models[0].voices.len() == 2
+        assert audio_models[0].formats.len() == 2
+        assert audio_models[0].max_characters == 4000
+        assert pricing_models.len() == 2
+        let merged = merge_catalog(audio_models, move pricing_models)
+        assert merged.len() == 2
+        assert merged[0].cost.contains("1M characters")
+        assert merged[0].quality.contains("1412")
+        assert merged[0].quality.contains("rank 2")
+    }
+}
+
+test "saved live catalogs have speech models" {
+    provide { std.sys.Host } {
+        let audio = std.sys.Fs.read_text("fixtures/audio_speech_models.json")?
+        let pricing = std.sys.Fs.read_text("fixtures/speech_models.json")?
+        let audio_models = parse_models(audio)
+        let pricing_models = parse_models(pricing)
+        assert audio_models.len() > 0
+        assert pricing_models.len() > 0
+        assert !audio_models[0].id.is_empty()
+        let merged = merge_catalog(audio_models, move pricing_models)
+        assert merged.len() > 0
+    }
+}
+
+test "pricing keeps metering units explicit" {
+    assert cost_for("elevenlabs/eleven-flash-v2.5", "0.00004", "0") == "$40.0 / 1M characters"
+    assert cost_for("google/gemini-tts", "0.0000005", "0.000009") == "$0.5 / 1M input tokens + $9.0 / 1M output tokens"
+    assert cost_for("bytedance/seed-tts", "0", "0.00003") == "$30.0 / second (est.)"
+}
+
+test "quality without benchmark is honest" {
+    let body = "{\"id\":\"demo/unrated\",\"name\":\"Unrated\"}"
+    let models = parse_models(body)
+    assert models.len() == 1
+    assert models[0].quality == "Not benchmarked"
+}
+
+test "sentence chunking preserves order and limits" {
+    let source = "First sentence ends here. Second sentence is longer and keeps its order. Final."
+    let chunks = chunk_text(source, 32)
+    assert chunks.len() >= 3
+    for chunk in chunks {
+        assert chunk.len() <= 32
+    }
+    let joined = std.text.join(chunks, " ")
+    assert joined.contains("First sentence")
+    assert joined.contains("Second sentence")
+    assert joined.ends_with("Final.")
+}
+
+test "continuation skips configured AX regions" {
+    let nodes = []
+    nodes.push(ax_node(std.u64.MAX, .Root, ""))
+    nodes.push(ax_node(0, .Paragraph, "Selected paragraph."))
+    nodes.push(ax_node(0, .Table, "Pricing table"))
+    nodes.push(ax_node(2, .Cell, "Cell one"))
+    nodes.push(ax_node(0, .Footer, "Footer boilerplate"))
+    nodes.push(ax_node(4, .Paragraph, "Footer child"))
+    nodes.push(AxNode { parent: 0, role: .Paragraph, text: "function noisy() { return x; }", dom_hint: "code" })
+    nodes.push(ax_node(0, .Navigation, "Navigation"))
+    nodes.push(ax_node(7, .Link, "Home"))
+    nodes.push(ax_node(0, .Paragraph, "Normal continuation."))
+    let result = extract_continuation(nodes, 1, SkipSettings {})
+    assert result.contains("Normal continuation.")
+    assert !result.contains("Cell one")
+    assert !result.contains("Footer child")
+    assert !result.contains("function noisy")
+    assert !result.contains("Home")
+}
+
+test "continuation starts after exact selection" {
+    let document = "Intro selection ends here. Following paragraph.\nFinal paragraph."
+    let tail = continuation_after(document, "selection")
+    assert tail.starts_with(" ends here.")
+    let filtered = filter_continuation(tail, SkipSettings {})
+    assert filtered.contains("Following paragraph.")
+    assert filtered.contains("Final paragraph.")
+}
+
+test "missing continuation point is explicit" {
+    assert continuation_after("A document", "missing").is_empty()
+}
+
+test "explicit speech payload omits unsupported voice" {
+    let payload = speech_payload(SpeechRequest { model: "qwen/qwen-audio-3.1-tts-next", input: "Hello", voice: "default", response_format: "mp3", omit_voice: true })
+    assert payload.contains("\"model\"")
+    assert payload.contains("\"input\":\"Hello\"")
+    assert payload.contains("\"response_format\":\"mp3\"")
+    assert !payload.contains("\"voice\"")
+}
+
+test "speech payload escapes user text" {
+    let payload = speech_payload(SpeechRequest { model: "demo/voice", input: "say \"hi\"\nnow", voice: "nova", response_format: "wav", omit_voice: false })
+    assert payload.contains("\\\"hi\\\"")
+    assert payload.contains("\\n")
+    assert payload.contains("\"voice\":\"nova\"")
+}

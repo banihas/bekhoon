@@ -1,0 +1,1 @@
+{"data":[{"id":"demo/voice","name":"Demo Voice","pricing":{"prompt":"0.00004","completion":"0"},"benchmarks":{"design_arena":[{"category":"text-to-speech","elo":1412,"rank":2,"win_rate":78.5}]}},{"id":"demo/gemini","name":"Gemini Fixture","pricing":{"prompt":"0.0000005","completion":"0.000009"}}]}
