@@ -53,7 +53,6 @@ pub struct Document {
 pub struct Model {
     id: str
     name: str
-    description: str
     provider: str
     voices: Vec<str>
     formats: Vec<str>
@@ -302,7 +301,6 @@ priv struct JsonBenchmarks {
 priv struct JsonAudioModel {
     id: str
     name: Option<str> = .None
-    description: Option<str> = .None
     input_modalities: Vec<JsonModality> = []
     output_modalities: Vec<JsonModality> = []
     endpoints: Vec<JsonEndpoint> = []
@@ -317,7 +315,6 @@ priv struct JsonAudioCatalog {
 priv struct JsonPriceModel {
     id: str
     name: Option<str> = .None
-    description: Option<str> = .None
     provider_name: Option<str> = .None
     owned_by: Option<str> = .None
     pricing: Option<JsonPricing> = .None
@@ -412,10 +409,9 @@ priv fn quality_from(move benchmarks: Option<JsonBenchmarks>) -> str {
 }
 
 priv fn audio_model_to_model(move model: JsonAudioModel) -> Model {
-    let JsonAudioModel { id, name, description, input_modalities, output_modalities, endpoints } = model
+    let JsonAudioModel { id, name, input_modalities, output_modalities, endpoints } = model
     let name_raw = opt_str(name)
     let name = if name_raw.is_empty() { id.clone() } else { name_raw }
-    let description = opt_str(description)
     let provider = "OpenRouter"
     let provider_set = false
     let max_chars: u64 = 0
@@ -453,7 +449,6 @@ priv fn audio_model_to_model(move model: JsonAudioModel) -> Model {
     Model {
         id,
         name,
-        description,
         provider,
         voices,
         formats,
@@ -464,10 +459,9 @@ priv fn audio_model_to_model(move model: JsonAudioModel) -> Model {
 }
 
 priv fn price_model_to_model(move model: JsonPriceModel) -> Model {
-    let JsonPriceModel { id, name, description, provider_name, owned_by, pricing, supported_voices, benchmarks } = model
+    let JsonPriceModel { id, name, provider_name, owned_by, pricing, supported_voices, benchmarks } = model
     let name_raw = opt_str(name)
     let name = if name_raw.is_empty() { id.clone() } else { name_raw }
-    let description = opt_str(description)
     let provider_name = opt_str(provider_name)
     let owned_by = opt_str(owned_by)
     let provider = if !provider_name.is_empty() {
@@ -491,7 +485,6 @@ priv fn price_model_to_model(move model: JsonPriceModel) -> Model {
     Model {
         id,
         name,
-        description,
         provider,
         voices: opt_voices(supported_voices),
         formats: [],

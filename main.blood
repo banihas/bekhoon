@@ -93,17 +93,16 @@ priv fn maybe_finish_catalog(mut s: State) needs { Mac } {
             }
         }
     } else {
-        if s.catalog_initial {
-            let saved_model = preference_text("model")
-            s.selected_model = model_index(s.models.view_of(), saved_model)
-            let saved_voice = preference_text("voice")
-            s.selected_voice = resolve_voice(s.models[s.selected_model], saved_voice)
-            if s.selected_voice != saved_voice {
-                save_preference_text("voice", s.selected_voice)
-            }
-        } else {
-            s.selected_model = 0
-            s.selected_voice = model_voice(s.models[0], 0)
+        let saved_model = preference_text("model")
+        s.selected_model = model_index(s.models.view_of(), saved_model)
+        let resolved_model = s.models[s.selected_model].id.clone()
+        if resolved_model != saved_model {
+            save_preference_text("model", resolved_model)
+        }
+        let saved_voice = preference_text("voice")
+        s.selected_voice = resolve_voice(s.models[s.selected_model], saved_voice)
+        if s.selected_voice != saved_voice {
+            save_preference_text("voice", s.selected_voice)
         }
         if !s.reading {
             if !s.permission {

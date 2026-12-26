@@ -36,7 +36,7 @@ Refresh calls both public endpoints:
 - `GET https://openrouter.ai/api/v1/audio/speech/models`
 - `GET https://openrouter.ai/api/v1/models?output_modalities=speech`
 
-The picker shows model id/name, provider, catalog voices, playable output formats, published character limits, pricing, and `benchmarks.design_arena` quality when available. It prefers the `text-to-speech` benchmark category and falls back to `audiorealism`; missing benchmarks display **Not benchmarked**. Pricing derives units from the published rate shape: prompt and completion rates together are shown per million tokens, a prompt-only rate per million characters, and a completion-only rate per second. The displayed value is an estimate when the endpoint does not publish an explicit unit.
+The picker shows model id/name, provider, catalog voices, pricing, and `benchmarks.design_arena` quality when available, and marks models without a playable mp3/wav format as preview unavailable. It prefers the `text-to-speech` benchmark category and falls back to `audiorealism`; missing benchmarks display **Not benchmarked**. Pricing derives units from the published rate shape: prompt and completion rates together are shown per million tokens, a prompt-only rate per million characters, and a completion-only rate per second. The displayed value is an estimate when the endpoint does not publish an explicit unit. Character limits (falling back to 1800 when unpublished) and output formats determine chunking and preview availability.
 
 Voice previews use the same synthesis/playback path as reading. `mp3` and `wav` are playable. PCM-only entries, and pricing-only entries without published output formats, are listed but marked preview unavailable rather than sent an unsupported format.
 
