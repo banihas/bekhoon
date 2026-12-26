@@ -29,6 +29,7 @@ pub struct State {
     api_key_input: str
     status: str
     source: str
+    last_triggered_selection: str = ""
     models: Vec<Model>
     selected_model: u64
     selected_voice: str
@@ -38,6 +39,8 @@ pub struct State {
     catalog_pricing_body: str = ""
     catalog_audio_done: bool = false
     catalog_pricing_done: bool = false
+    catalog_audio_failed: bool = false
+    catalog_pricing_failed: bool = false
     catalog_pending: bool = false
     catalog_initial: bool = false
     reading: bool = false
@@ -59,12 +62,20 @@ priv fn start_catalog(mut s: State, initial: bool) needs { Mac } {
     s.catalog_pricing_body = ""
     s.catalog_audio_done = false
     s.catalog_pricing_done = false
+    s.catalog_audio_failed = false
+    s.catalog_pricing_failed = false
     s.catalog_pending = true
     s.catalog_initial = initial
     s.catalog_audio_req = fetch_start("/audio/speech/models", s.api_key, 0u64)
-    if s.catalog_audio_req == 0u64 { s.catalog_audio_done = true }
+    if s.catalog_audio_req == 0u64 {
+        s.catalog_audio_done = true
+        s.catalog_audio_failed = true
+    }
     s.catalog_pricing_req = fetch_start("/models?output_modalities=speech", s.api_key, 0u64)
-    if s.catalog_pricing_req == 0u64 { s.catalog_pricing_done = true }
+    if s.catalog_pricing_req == 0u64 {
+        s.catalog_pricing_done = true
+        s.catalog_pricing_failed = true
+    }
     if !initial { s.status = "Refreshing models..." }
     maybe_finish_catalog(mut s)
 }
@@ -76,15 +87,21 @@ priv fn maybe_finish_catalog(mut s: State) needs { Mac } {
     let pricing = s.catalog_pricing_body.clone()
     let audio_models = parse_models(audio)
     let pricing_models = parse_models(pricing)
-    let audio_failed = audio_models.is_empty()
+    let audio_failed = s.catalog_audio_failed || audio_models.is_empty()
+    let pricing_failed = s.catalog_pricing_failed || pricing_models.is_empty()
     let models = if !audio_failed {
-        merge_catalog(audio_models, pricing_models)
+        if !pricing_failed {
+            merge_catalog(audio_models, pricing_models)
+        } else if !s.catalog_initial && !s.models.is_empty() {
+            carry_catalog_metadata(audio_models, s.models.view_of())
+        } else {
+            audio_models
+        }
     } else if s.catalog_initial || s.models.is_empty() {
         pricing_models
     } else {
         merge_catalog(s.models.clone(), pricing_models)
     }
-    let refresh_failed = !s.catalog_initial && audio_failed
     s.models = models
     if s.models.is_empty() {
         s.selected_model = 0
@@ -115,8 +132,18 @@ priv fn maybe_finish_catalog(mut s: State) needs { Mac } {
                 s.status = "Accessibility permission needed"
             } else if s.api_key.is_empty() {
                 s.status = "No OpenRouter API key configured"
-            } else if refresh_failed {
-                s.status = "Catalog refresh failed"
+            } else if audio_failed {
+                if s.catalog_initial {
+                    s.status = "Audio catalog unavailable; press Refresh"
+                } else {
+                    s.status = "Catalog refresh failed"
+                }
+            } else if pricing_failed {
+                if s.catalog_initial {
+                    s.status = "Pricing unavailable; press Refresh"
+                } else {
+                    s.status = "Catalog refreshed; pricing unavailable"
+                }
             } else if s.catalog_initial {
                 s.status = "Ready"
             } else {
@@ -406,8 +433,10 @@ priv fn poll_completions(mut s: State) needs { Mac } {
                 Mac.drop_result()
                 if id == s.catalog_audio_req {
                     s.catalog_audio_done = true
+                    s.catalog_audio_failed = true
                 } else {
                     s.catalog_pricing_done = true
+                    s.catalog_pricing_failed = true
                 }
             }
             maybe_finish_catalog(mut s)
@@ -623,7 +652,9 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Mac 
             save_preference_bool("skip_navigation", s.skip.navigation)
         }
         Msg.Read => {
-            start_selection(mut s, bridge_text(1))
+            let selected = bridge_text(1)
+            s.last_triggered_selection = selected.clone()
+            start_selection(mut s, selected)
         }
         Msg.Stop => {
             stop_active(mut s, "Ready")
@@ -677,7 +708,10 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Mac 
             let trigger = Mac.poll_trigger()
             if trigger != 0 && s.auto_read {
                 let selected = bridge_text(1)
-                if !selected.trim().is_empty() {
+                if selected.trim().is_empty() {
+                    s.last_triggered_selection = ""
+                } else if selected != s.last_triggered_selection {
+                    s.last_triggered_selection = selected.clone()
                     stop_active(mut s, "")
                     start_selection(mut s, selected)
                 }

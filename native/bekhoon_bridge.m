@@ -797,7 +797,7 @@ void bekhoon_set_string(const uint8_t *key, size_t key_len, const uint8_t *value
 int64_t bekhoon_register_monitors(void) {
     install_workspace_observer();
     if (!g_mouse_monitor) {
-        NSEventMask mask = NSEventMaskLeftMouseUp | NSEventMaskRightMouseUp;
+        NSEventMask mask = NSEventMaskLeftMouseUp;
         g_mouse_monitor = [NSEvent addGlobalMonitorForEventsMatchingMask:mask handler:^(NSEvent *event) {
             (void)event;
             atomic_store_explicit(&g_triggered, 1, memory_order_release);

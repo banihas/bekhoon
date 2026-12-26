@@ -550,6 +550,26 @@ pub fn merge_catalog(audio: Vec<Model>, move pricing: Vec<Model>) -> Vec<Model> 
     merged
 }
 
+pub fn carry_catalog_metadata(audio: Vec<Model>, previous: [Model]) -> Vec<Model> {
+    let models: Vec<Model> = []
+    for model in audio {
+        let owned = model.clone()
+        for old in previous {
+            if old.id == owned.id {
+                if owned.cost == "not published" {
+                    owned.cost = old.cost.clone()
+                }
+                if owned.quality == "Not benchmarked" {
+                    owned.quality = old.quality.clone()
+                }
+                break
+            }
+        }
+        models.push(owned)
+    }
+    models
+}
+
 pub fn model_index(models: [Model], id: str) -> u64 {
     for i in 0..models.len() {
         if models[i].id == id { return i }

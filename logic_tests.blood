@@ -204,3 +204,17 @@ test "speech payload escapes JSON control characters" {
     let payload = speech_payload(SpeechRequest { model: "demo/voice", input, voice: "nova", response_format: "wav", omit_voice: false })
     assert payload.contains("a\\tb\\rc\\bd\\fe\\u0001f")
 }
+
+test "refresh without pricing keeps prior metadata for matching audio models" {
+    provide { std.sys.Host } {
+        let audio = std.sys.Fs.read_text("fixtures/test_catalog.json")?
+        let pricing = std.sys.Fs.read_text("fixtures/test_pricing.json")?
+        let fresh = parse_models(audio)
+        let previous = merge_catalog(fresh.clone(), parse_models(pricing))
+        let carried = carry_catalog_metadata(fresh, previous.view_of())
+        assert carried.len() == 1
+        assert carried[0].cost.contains("1M characters")
+        assert carried[0].quality.contains("1412")
+        assert carried[0].quality.contains("rank 2")
+    }
+}
