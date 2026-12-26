@@ -15,6 +15,8 @@ pub enum Msg {
     SelectModel(u64)
     SelectVoice(str)
     ApiKey(str)
+    SaveKey
+    ClearKey
     Tick
 }
 
@@ -202,67 +204,162 @@ priv fn refresh(mut s: State) -> State needs { Mac } {
     s.clone()
 }
 
+@derive(Copy)
+priv struct UiTheme {
+    canvas: ui.StyleId
+    panel: ui.StyleId
+    panel_subtle: ui.StyleId
+    primary: ui.StyleId
+    secondary: ui.StyleId
+    field: ui.StyleId
+    title: ui.StyleId
+    body: ui.StyleId
+    muted: ui.StyleId
+    eyebrow: ui.StyleId
+    status: ui.StyleId
+    warning: ui.StyleId
+}
+
+priv fn ui_theme(mut v: ui.View<Msg>) -> UiTheme {
+    let canvas = ui.Color.srgb(18, 19, 22, 1.0)
+    let surface = ui.Color.srgb(27, 29, 34, 1.0)
+    let surface_subtle = ui.Color.srgb(23, 25, 29, 1.0)
+    let field_bg = ui.Color.srgb(14, 16, 20, 1.0)
+    let border = ui.Color.srgb(52, 55, 64, 1.0)
+    let text = ui.Color.srgb(238, 240, 245, 1.0)
+    let muted = ui.Color.srgb(157, 162, 174, 1.0)
+    let indigo = ui.Color.srgb(95, 92, 242, 1.0)
+    let indigo_hover = ui.Color.srgb(116, 113, 255, 1.0)
+    let white = ui.Color.srgb(255, 255, 255, 1.0)
+    let amber = ui.Color.srgb(184, 137, 54, 1.0)
+    let canvas_style = v.style(ui.Style.plain().with_bg(canvas).with_color(text))
+    let panel_style = v.style(ui.Style.plain().with_bg(surface).with_border(1.0, border).with_radius(10.0).with_pad_all(12.0))
+    let subtle_style = v.style(ui.Style.plain().with_bg(surface_subtle).with_border(1.0, border).with_radius(10.0).with_pad_all(12.0))
+    let primary_style = v.style(ui.Style.plain().with_bg(indigo).with_hover_bg(indigo_hover).with_pressed_bg(indigo_hover).with_color(white).with_radius(7.0).with_pad_xy(13.0, 8.0))
+    let secondary_style = v.style(ui.Style.plain().with_bg(surface_subtle).with_hover_bg(surface).with_pressed_bg(surface).with_border(1.0, border).with_color(text).with_radius(7.0).with_pad_xy(12.0, 8.0))
+    let field_style = v.style(ui.Style.plain().with_bg(field_bg).with_border(1.0, border).with_color(text).with_radius(7.0).with_pad_xy(10.0, 7.0))
+    let title_style = v.style(ui.Style.plain().with_color(text).with_font(ui.Font.sized(16.0, 0)))
+    let body_style = v.style(ui.Style.plain().with_color(text).with_font(ui.Font.sized(12.0, 0)))
+    let muted_style = v.style(ui.Style.plain().with_color(muted).with_font(ui.Font.sized(11.0, 0)))
+    let eyebrow_style = v.style(ui.Style.plain().with_color(muted).with_font(ui.Font.sized(10.0, 0)))
+    let status_style = v.style(ui.Style.plain().with_bg(surface_subtle).with_border(1.0, border).with_color(text).with_radius(6.0).with_pad_xy(9.0, 5.0))
+    let warning_style = v.style(ui.Style.plain().with_bg(ui.Color.srgb(43, 36, 24, 1.0)).with_border(1.0, amber).with_color(text).with_radius(8.0).with_pad_all(12.0))
+    UiTheme { canvas: canvas_style, panel: panel_style, panel_subtle: subtle_style, primary: primary_style, secondary: secondary_style, field: field_style, title: title_style, body: body_style, muted: muted_style, eyebrow: eyebrow_style, status: status_style, warning: warning_style }
+}
+
+priv fn toggle_auto(_value: bool) -> Msg { Msg.ToggleAuto }
+priv fn toggle_continue(_value: bool) -> Msg { Msg.ToggleContinue }
+priv fn toggle_tables(_value: bool) -> Msg { Msg.ToggleTables }
+priv fn toggle_footers(_value: bool) -> Msg { Msg.ToggleFooters }
+priv fn toggle_code(_value: bool) -> Msg { Msg.ToggleCode }
+priv fn toggle_navigation(_value: bool) -> Msg { Msg.ToggleNavigation }
+
 fn draw(s: State, mut v: ui.View<Msg>) {
-    v.scroll("main", ui.Box { h: .Fill }) { mut v =>
-        v.col("root", ui.Box { gap: 14.0 }) { mut v =>
-        v.key(.Char { ch: 'r' }, ui.Mods { cmd: true, opt: true }, Msg.Read)
-        v.key(.F { n: 12 }, ui.Mods {}, Msg.Tick)
-        ui.kit.card_titled(mut v, "hero", "Bekhoon", "OpenRouter read-aloud for macOS", .Elevated, .Dark) { mut v =>
-            ui.kit.badge(mut v, "status", s.status, .Accent, .Dark)
-            v.label(s.source)
-            v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
-                v.button("read", "Read selection", Msg.Read)
-                v.button("stop", "Stop", Msg.Stop)
-                v.button("refresh", "Refresh catalog", Msg.Refresh)
-            }
-            ui.kit.kbd(mut v, "shortcut", "⌥⌘R", .Dark)
-            v.label("Select text anywhere, then use the shortcut. Press it again while reading to stop.")
-            if !s.permission {
-                ui.kit.callout(mut v, "accessibility", .Warn, "Accessibility permission needed", "Bekhoon needs macOS Accessibility access to read another app's selection.", .Dark)
-                v.button("permission", "Open Accessibility Settings", Msg.OpenPermission)
-            }
-        }
-        ui.kit.card_titled(mut v, "behavior", "Reading behavior", "Continuation filters apply only after explicit selection", .Subtle, .Dark) { mut v =>
-            ui.kit.switch(mut v, "auto", "Auto-read after selection", s.auto_read, Msg.ToggleAuto, .Dark)
-            ui.kit.switch(mut v, "continue", "Continue with following page text", s.continue_reading, Msg.ToggleContinue, .Dark)
-            v.label("Skip unhelpful page regions:")
-            ui.kit.switch(mut v, "tables", "Tables", s.skip.tables, Msg.ToggleTables, .Dark)
-            ui.kit.switch(mut v, "footers", "Footers and headers", s.skip.footers, Msg.ToggleFooters, .Dark)
-            ui.kit.switch(mut v, "code", "Code blocks", s.skip.code, Msg.ToggleCode, .Dark)
-            ui.kit.switch(mut v, "navigation", "Navigation and sidebars", s.skip.navigation, Msg.ToggleNavigation, .Dark)
-        }
-        ui.kit.card_titled(mut v, "account", "OpenRouter", "Your key stays in the macOS Keychain", .Outlined, .Dark) { mut v =>
-            v.field("api-key", "API key", s.api_key, ui.FieldSpec {}, { move value => Msg.ApiKey(value) })
-            ui.kit.badge(mut v, "key-state", if s.api_key.is_empty() { "Not configured" } else { "Configured" }, if s.api_key.is_empty() { .Neutral } else { .Ok }, .Dark)
-            v.label("The public catalog can refresh without a key. Preview and reading require one.")
-        }
-        ui.kit.card_titled(mut v, "models", "Voice model", "Preview a voice, compare cost, quality, and formats", .Elevated, .Dark) { mut v =>
-            if s.models.is_empty() {
-                v.label("No catalog loaded. Refresh to retry public metadata.")
-            } else {
-                for i in 0..s.models.len() {
-                    v.button("model-${i}", s.models[i].name, Msg.SelectModel(i))
+    let t = ui_theme(mut v)
+    v.scroll("main", ui.Box { h: .Fill, style: t.canvas }) { mut v =>
+        v.col("root", ui.Box { gap: 10.0, pad: ui.Insets.all(14.0), style: t.canvas }) { mut v =>
+            v.key(.Char { ch: 'r' }, ui.Mods { cmd: true, opt: true }, Msg.Read)
+            v.key(.F { n: 12 }, ui.Mods {}, Msg.Tick)
+            v.row("header", ui.Box { gap: 12.0 }) { mut v =>
+                v.col("brand", ui.Box { gap: 2.0 }) { mut v =>
+                    v.label_styled("BEKHOON", t.eyebrow)
+                    v.label_styled("Read aloud, without leaving your flow", t.title)
                 }
-                let model = s.models[s.selected_model]
-                ui.kit.badge(mut v, "model-id", model.id, .Link, .Dark)
-                v.label(model.provider)
-                v.label(model.cost)
-                v.label(model.quality)
-                v.label("Voice")
-                if model.voices.is_empty() {
-                    v.label("Default voice")
-                } else {
-                    for i in 0..model.voices.len() {
-                        v.button("voice-${i}", model.voices[i], Msg.SelectVoice(model.voices[i].clone()))
+                v.label_styled(s.status, t.status)
+            }
+            v.col("hero", ui.Box { gap: 10.0, style: t.panel }) { mut v =>
+                v.label_styled(if s.source == "No selection yet" { "Ready when you are" } else { s.source }, t.body)
+                v.label_styled("Highlight text in any app, then press Option-Command-R.", t.muted)
+                v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
+                    v.button_styled("read", "▶  Read selection", t.primary, Msg.Read)
+                    v.button_styled("stop", "■  Stop", t.secondary, Msg.Stop)
+                    v.button_styled("refresh", "↻  Refresh", t.secondary, Msg.Refresh)
+                    v.label_styled("⌥⌘R", t.eyebrow)
+                }
+                if !s.permission {
+                    v.col("permission", ui.Box { gap: 8.0, style: t.warning }) { mut v =>
+                        v.label_styled("Accessibility permission needed", t.body)
+                        v.label_styled("Grant access in macOS Privacy & Security to read another app's selection.", t.muted)
+                        v.button_styled("permission", "Open Accessibility Settings", t.secondary, Msg.OpenPermission)
                     }
                 }
-                v.button("preview", "Preview selected voice", Msg.Preview)
-                v.label("Output: mp3/wav preferred; PCM-only models are marked non-previewable.")
             }
-        }
-        ui.kit.card_toned(mut v, "privacy", .Subtle, .Dark) { mut v =>
-            v.label("Privacy: selected and continuation text is sent to OpenRouter for synthesis; it is not stored locally.")
-        }
+            v.col("behavior", ui.Box { gap: 8.0, style: t.panel_subtle }) { mut v =>
+                v.label_styled("READING BEHAVIOR", t.eyebrow)
+                v.label_styled("Keep the useful parts", t.title)
+                v.label_styled("Continuation filters never change text you explicitly selected.", t.muted)
+                v.toggle_styled("auto", "Auto-read after selection", s.auto_read, t.secondary, toggle_auto)
+                v.toggle_styled("continue", "Continue with following page text", s.continue_reading, t.secondary, toggle_continue)
+                v.label_styled("Skip in automatic continuation", t.eyebrow)
+                v.row("filters", ui.Box { gap: 8.0 }) { mut v =>
+                    v.toggle_styled("tables", "Tables", s.skip.tables, t.secondary, toggle_tables)
+                    v.toggle_styled("footers", "Footers", s.skip.footers, t.secondary, toggle_footers)
+                    v.toggle_styled("code", "Code", s.skip.code, t.secondary, toggle_code)
+                    v.toggle_styled("navigation", "Navigation", s.skip.navigation, t.secondary, toggle_navigation)
+                }
+            }
+            v.row("lower", ui.Box { gap: 12.0 }) { mut v =>
+                v.col("account", ui.Box { gap: 8.0, style: t.panel_subtle }) { mut v =>
+                    v.label_styled("ACCOUNT", t.eyebrow)
+                    v.label_styled("OpenRouter", t.title)
+                    v.label_styled("Key stored in macOS Keychain", t.muted)
+                    v.field("api-key", "Paste API key", s.api_key, ui.FieldSpec { style: t.field }, { move value => Msg.ApiKey(value) })
+                    v.row("key-actions", ui.Box { gap: 8.0 }) { mut v =>
+                        v.button_styled("save-key", "Save key", t.primary, Msg.SaveKey)
+                        v.button_styled("clear-key", "Clear", t.secondary, Msg.ClearKey)
+                        v.label_styled(if s.api_key.is_empty() { "Not configured" } else { "Configured" }, t.muted)
+                    }
+                }
+                v.col("models", ui.Box { gap: 8.0, style: t.panel }) { mut v =>
+                    v.label_styled("VOICE MODEL", t.eyebrow)
+                    v.label_styled("Choose how Bekhoon sounds", t.title)
+                    if s.models.is_empty() {
+                        v.label_styled("No catalog loaded. Refresh to retry public metadata.", t.muted)
+                    } else {
+                        v.scroll("model-options", ui.Box { h: .Fixed { pt: 100.0 } }) { mut v =>
+                            v.col("model-list", ui.Box { gap: 4.0 }) { mut v =>
+                                for i in 0..s.models.len() {
+                                    v.button_styled("model-${i}", s.models[i].name, t.secondary, Msg.SelectModel(i))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !s.models.is_empty() {
+                let model = s.models[s.selected_model]
+                v.col("details", ui.Box { gap: 8.0, style: t.panel }) { mut v =>
+                    v.label_styled(model.name, t.title)
+                    v.label_styled(model.id, t.muted)
+                    v.row("model-meta", ui.Box { gap: 24.0 }) { mut v =>
+                        v.col("provider", ui.Box { gap: 2.0 }) { mut v =>
+                            v.label_styled("PROVIDER", t.eyebrow)
+                            v.label_styled(model.provider, t.body)
+                        }
+                        v.col("cost", ui.Box { gap: 2.0 }) { mut v =>
+                            v.label_styled("COST", t.eyebrow)
+                            v.label_styled(model.cost, t.body)
+                        }
+                        v.col("quality", ui.Box { gap: 2.0 }) { mut v =>
+                            v.label_styled("QUALITY", t.eyebrow)
+                            v.label_styled(model.quality, t.body)
+                        }
+                    }
+                    v.label_styled("VOICE", t.eyebrow)
+                    if model.voices.is_empty() {
+                        v.label_styled("Default voice", t.body)
+                    } else {
+                        v.row("voices", ui.Box { gap: 6.0 }) { mut v =>
+                            for i in 0..model.voices.len() {
+                                v.button_styled("voice-${i}", model.voices[i], t.secondary, Msg.SelectVoice(model.voices[i].clone()))
+                            }
+                        }
+                    }
+                    v.button_styled("preview", "▷  Preview selected voice", t.primary, Msg.Preview)
+                    v.label_styled("mp3/wav preferred · PCM-only models are marked non-previewable", t.muted)
+                }
+            }
+            v.label_styled("Privacy: selected and continuation text is sent to OpenRouter for synthesis; it is not stored locally.", t.muted)
         }
     }
 }
@@ -324,9 +421,17 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Mac 
             save_preference_text("voice", s.selected_voice)
         }
         Msg.ApiKey(key) => {
-            persist_key(key)
             s.api_key = key
+            s.status = if s.api_key.is_empty() { "Enter an OpenRouter API key" } else { "Key ready to save" }
+        }
+        Msg.SaveKey => {
+            persist_key(s.api_key)
             s.status = if s.api_key.is_empty() { "No OpenRouter API key configured" } else { "API key saved" }
+        }
+        Msg.ClearKey => {
+            persist_key("")
+            s.api_key = ""
+            s.status = "API key cleared"
         }
         Msg.Tick => {
             let trigger = Mac.poll_trigger()
@@ -341,6 +446,6 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Mac 
 pub fn main() -> u8 {
     provide { Mac, ui.WindowHost } {
         let state = initial_state()
-        ui.app.run("Bekhoon", 620.0, 860.0, state, draw, { mut state, move msg, mut cmds => update(mut state, move msg, mut cmds) })
+        ui.app.run("Bekhoon", 760.0, 820.0, state, draw, { mut state, move msg, mut cmds => update(mut state, move msg, mut cmds) })
     }
 }
