@@ -26,6 +26,7 @@ pub struct State {
     skip: SkipSettings
     permission: bool
     api_key: str
+    api_key_input: str
     status: str
     source: str
     models: Vec<Model>
@@ -72,10 +73,11 @@ priv fn initial_state() -> State needs { Mac } {
         },
         permission,
         api_key: key,
+        api_key_input: "",
         status,
         source: "No selection yet",
         models,
-        selected_model: 0,
+        selected_model,
         selected_voice: voice
     }
 }
@@ -211,6 +213,9 @@ priv struct UiTheme {
     panel_subtle: ui.StyleId
     primary: ui.StyleId
     secondary: ui.StyleId
+    toggle_on: ui.StyleId
+    toggle_off: ui.StyleId
+    selected: ui.StyleId
     field: ui.StyleId
     title: ui.StyleId
     body: ui.StyleId
@@ -237,6 +242,9 @@ priv fn ui_theme(mut v: ui.View<Msg>) -> UiTheme {
     let subtle_style = v.style(ui.Style.plain().with_bg(surface_subtle).with_border(1.0, border).with_radius(10.0).with_pad_all(12.0))
     let primary_style = v.style(ui.Style.plain().with_bg(indigo).with_hover_bg(indigo_hover).with_pressed_bg(indigo_hover).with_color(white).with_radius(7.0).with_pad_xy(13.0, 8.0))
     let secondary_style = v.style(ui.Style.plain().with_bg(surface_subtle).with_hover_bg(surface).with_pressed_bg(surface).with_border(1.0, border).with_color(text).with_radius(7.0).with_pad_xy(12.0, 8.0))
+    let toggle_on_style = v.style(ui.Style.plain().with_bg(indigo).with_hover_bg(indigo_hover).with_pressed_bg(indigo_hover).with_color(white).with_radius(7.0).with_pad_xy(12.0, 8.0))
+    let toggle_off_style = v.style(ui.Style.plain().with_bg(field_bg).with_hover_bg(surface).with_pressed_bg(surface).with_border(1.0, border).with_color(muted).with_radius(7.0).with_pad_xy(12.0, 8.0))
+    let selected_style = v.style(ui.Style.plain().with_bg(ui.Color.srgb(44, 43, 78, 1.0)).with_hover_bg(ui.Color.srgb(53, 51, 92, 1.0)).with_border(1.0, indigo).with_color(text).with_radius(7.0).with_pad_xy(12.0, 8.0))
     let field_style = v.style(ui.Style.plain().with_bg(field_bg).with_border(1.0, border).with_color(text).with_radius(7.0).with_pad_xy(10.0, 7.0))
     let title_style = v.style(ui.Style.plain().with_color(text).with_font(ui.Font.sized(16.0, 0)))
     let body_style = v.style(ui.Style.plain().with_color(text).with_font(ui.Font.sized(12.0, 0)))
@@ -244,7 +252,7 @@ priv fn ui_theme(mut v: ui.View<Msg>) -> UiTheme {
     let eyebrow_style = v.style(ui.Style.plain().with_color(muted).with_font(ui.Font.sized(10.0, 0)))
     let status_style = v.style(ui.Style.plain().with_bg(surface_subtle).with_border(1.0, border).with_color(text).with_radius(6.0).with_pad_xy(9.0, 5.0))
     let warning_style = v.style(ui.Style.plain().with_bg(ui.Color.srgb(43, 36, 24, 1.0)).with_border(1.0, amber).with_color(text).with_radius(8.0).with_pad_all(12.0))
-    UiTheme { canvas: canvas_style, panel: panel_style, panel_subtle: subtle_style, primary: primary_style, secondary: secondary_style, field: field_style, title: title_style, body: body_style, muted: muted_style, eyebrow: eyebrow_style, status: status_style, warning: warning_style }
+    UiTheme { canvas: canvas_style, panel: panel_style, panel_subtle: subtle_style, primary: primary_style, secondary: secondary_style, toggle_on: toggle_on_style, toggle_off: toggle_off_style, selected: selected_style, field: field_style, title: title_style, body: body_style, muted: muted_style, eyebrow: eyebrow_style, status: status_style, warning: warning_style }
 }
 
 priv fn toggle_auto(_value: bool) -> Msg { Msg.ToggleAuto }
@@ -257,7 +265,7 @@ priv fn toggle_navigation(_value: bool) -> Msg { Msg.ToggleNavigation }
 fn draw(s: State, mut v: ui.View<Msg>) {
     let t = ui_theme(mut v)
     v.scroll("main", ui.Box { h: .Fill, style: t.canvas }) { mut v =>
-        v.col("root", ui.Box { gap: 10.0, pad: ui.Insets.all(14.0), style: t.canvas }) { mut v =>
+        v.col("root", ui.Box { gap: 10.0, pad: ui.Insets { left: 14.0, top: 32.0, right: 14.0, bottom: 12.0 }, style: t.canvas }) { mut v =>
             v.key(.Char { ch: 'r' }, ui.Mods { cmd: true, opt: true }, Msg.Read)
             v.key(.F { n: 12 }, ui.Mods {}, Msg.Tick)
             v.row("header", ui.Box { gap: 12.0 }) { mut v =>
@@ -288,14 +296,16 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                 v.label_styled("READING BEHAVIOR", t.eyebrow)
                 v.label_styled("Keep the useful parts", t.title)
                 v.label_styled("Continuation filters never change text you explicitly selected.", t.muted)
-                v.toggle_styled("auto", "Auto-read after selection", s.auto_read, t.secondary, toggle_auto)
-                v.toggle_styled("continue", "Continue with following page text", s.continue_reading, t.secondary, toggle_continue)
+                v.row("behavior-main", ui.Box { gap: 8.0 }) { mut v =>
+                    v.toggle_styled("auto", if s.auto_read { "✓  Auto-read after selection" } else { "Auto-read after selection" }, s.auto_read, if s.auto_read { t.toggle_on } else { t.toggle_off }, toggle_auto)
+                    v.toggle_styled("continue", if s.continue_reading { "✓  Continue with following page text" } else { "Continue with following page text" }, s.continue_reading, if s.continue_reading { t.toggle_on } else { t.toggle_off }, toggle_continue)
+                }
                 v.label_styled("Skip in automatic continuation", t.eyebrow)
                 v.row("filters", ui.Box { gap: 8.0 }) { mut v =>
-                    v.toggle_styled("tables", "Tables", s.skip.tables, t.secondary, toggle_tables)
-                    v.toggle_styled("footers", "Footers", s.skip.footers, t.secondary, toggle_footers)
-                    v.toggle_styled("code", "Code", s.skip.code, t.secondary, toggle_code)
-                    v.toggle_styled("navigation", "Navigation", s.skip.navigation, t.secondary, toggle_navigation)
+                    v.toggle_styled("tables", if s.skip.tables { "✓  Tables" } else { "Tables" }, s.skip.tables, if s.skip.tables { t.toggle_on } else { t.toggle_off }, toggle_tables)
+                    v.toggle_styled("footers", if s.skip.footers { "✓  Footers" } else { "Footers" }, s.skip.footers, if s.skip.footers { t.toggle_on } else { t.toggle_off }, toggle_footers)
+                    v.toggle_styled("code", if s.skip.code { "✓  Code" } else { "Code" }, s.skip.code, if s.skip.code { t.toggle_on } else { t.toggle_off }, toggle_code)
+                    v.toggle_styled("navigation", if s.skip.navigation { "✓  Navigation" } else { "Navigation" }, s.skip.navigation, if s.skip.navigation { t.toggle_on } else { t.toggle_off }, toggle_navigation)
                 }
             }
             v.row("lower", ui.Box { gap: 12.0 }) { mut v =>
@@ -303,7 +313,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                     v.label_styled("ACCOUNT", t.eyebrow)
                     v.label_styled("OpenRouter", t.title)
                     v.label_styled("Key stored in macOS Keychain", t.muted)
-                    v.field("api-key", "Paste API key", s.api_key, ui.FieldSpec { style: t.field }, { move value => Msg.ApiKey(value) })
+                    v.field("api-key", "Replace API key", s.api_key_input, ui.FieldSpec { style: t.field }, { move value => Msg.ApiKey(value) })
                     v.row("key-actions", ui.Box { gap: 8.0 }) { mut v =>
                         v.button_styled("save-key", "Save key", t.primary, Msg.SaveKey)
                         v.button_styled("clear-key", "Clear", t.secondary, Msg.ClearKey)
@@ -319,7 +329,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                         v.scroll("model-options", ui.Box { h: .Fixed { pt: 100.0 } }) { mut v =>
                             v.col("model-list", ui.Box { gap: 4.0 }) { mut v =>
                                 for i in 0..s.models.len() {
-                                    v.button_styled("model-${i}", s.models[i].name, t.secondary, Msg.SelectModel(i))
+                                    v.button_styled("model-${i}", if i == s.selected_model { "✓  ${s.models[i].name}" } else { s.models[i].name }, if i == s.selected_model { t.selected } else { t.secondary }, Msg.SelectModel(i))
                                 }
                             }
                         }
@@ -351,15 +361,15 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                     } else {
                         v.row("voices", ui.Box { gap: 6.0 }) { mut v =>
                             for i in 0..model.voices.len() {
-                                v.button_styled("voice-${i}", model.voices[i], t.secondary, Msg.SelectVoice(model.voices[i].clone()))
+                                v.button_styled("voice-${i}", if model.voices[i] == s.selected_voice { "✓  ${model.voices[i]}" } else { model.voices[i] }, if model.voices[i] == s.selected_voice { t.selected } else { t.secondary }, Msg.SelectVoice(model.voices[i].clone()))
                             }
                         }
                     }
                     v.button_styled("preview", "▷  Preview selected voice", t.primary, Msg.Preview)
                     v.label_styled("mp3/wav preferred · PCM-only models are marked non-previewable", t.muted)
+                    v.label_styled("Privacy: selected and continuation text is sent to OpenRouter for synthesis; it is not stored locally.", t.muted)
                 }
             }
-            v.label_styled("Privacy: selected and continuation text is sent to OpenRouter for synthesis; it is not stored locally.", t.muted)
         }
     }
 }
@@ -421,16 +431,23 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Mac 
             save_preference_text("voice", s.selected_voice)
         }
         Msg.ApiKey(key) => {
-            s.api_key = key
-            s.status = if s.api_key.is_empty() { "Enter an OpenRouter API key" } else { "Key ready to save" }
+            s.api_key_input = key
+            s.status = if s.api_key_input.is_empty() { "Enter a replacement API key" } else { "Replacement ready to save" }
         }
         Msg.SaveKey => {
-            persist_key(s.api_key)
-            s.status = if s.api_key.is_empty() { "No OpenRouter API key configured" } else { "API key saved" }
+            if s.api_key_input.is_empty() {
+                s.status = if s.api_key.is_empty() { "Enter an OpenRouter API key" } else { "Enter a replacement or press Clear" }
+            } else {
+                persist_key(s.api_key_input)
+                s.api_key = s.api_key_input
+                s.api_key_input = ""
+                s.status = "API key saved"
+            }
         }
         Msg.ClearKey => {
             persist_key("")
             s.api_key = ""
+            s.api_key_input = ""
             s.status = "API key cleared"
         }
         Msg.Tick => {
