@@ -74,11 +74,17 @@ priv fn maybe_finish_catalog(mut s: State) needs { Mac } {
     s.catalog_pending = false
     let audio = s.catalog_audio_body.clone()
     let pricing = s.catalog_pricing_body.clone()
-    let models = if audio.is_empty() {
-        parse_models(pricing)
+    let audio_models = parse_models(audio)
+    let pricing_models = parse_models(pricing)
+    let audio_failed = audio_models.is_empty()
+    let models = if !audio_failed {
+        merge_catalog(audio_models, pricing_models)
+    } else if s.catalog_initial || s.models.is_empty() {
+        pricing_models
     } else {
-        merge_catalog(parse_models(audio), parse_models(pricing))
+        merge_catalog(s.models.clone(), pricing_models)
     }
+    let refresh_failed = !s.catalog_initial && audio_failed
     s.models = models
     if s.models.is_empty() {
         s.selected_model = 0
@@ -109,6 +115,8 @@ priv fn maybe_finish_catalog(mut s: State) needs { Mac } {
                 s.status = "Accessibility permission needed"
             } else if s.api_key.is_empty() {
                 s.status = "No OpenRouter API key configured"
+            } else if refresh_failed {
+                s.status = "Catalog refresh failed"
             } else if s.catalog_initial {
                 s.status = "Ready"
             } else {
