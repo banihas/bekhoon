@@ -45,7 +45,6 @@ pub struct AxNode {
     role: AxRole
     text: str
     hidden: bool = false
-    offscreen: bool = false
     monospaced: bool = false
     dom_hint: str = ""
 }
@@ -69,10 +68,6 @@ pub struct Model {
     max_characters: u64
     cost: str
     quality: str
-}
-
-priv fn find_or(text: str, needle: str, from: u64) -> u64 {
-    text.find_from(needle, from) ?? std.u64.MAX
 }
 
 priv fn read_u64(text: str, start: u64) -> (u64, u64) {
@@ -141,7 +136,6 @@ pub fn parse_document(packet: str) -> Document {
             role: role_from_u64(role_raw),
             text,
             hidden: (flags_raw & 1) != 0,
-            offscreen: (flags_raw & 2) != 0,
             monospaced: (flags_raw & 4) != 0,
             dom_hint
         })
@@ -152,16 +146,6 @@ pub fn parse_document(packet: str) -> Document {
         }
     }
     Document { nodes, anchor }
-}
-
-priv fn flatten_nodes(nodes: [AxNode]) -> str {
-    let parts: Vec<str> = []
-    for node in nodes {
-        if !node.text.is_empty() {
-            parts.push(node.text.clone())
-        }
-    }
-    std.text.join(parts, "\n")
 }
 
 pub fn document_text_empty(doc: Document) -> bool {
@@ -177,6 +161,7 @@ priv fn role_is_skip(role: AxRole, settings: SkipSettings) -> bool {
         .Footer | .Header => settings.footers
         .Navigation | .Sidebar | .Menu | .Toolbar => settings.navigation
         .Code => settings.code
+        .TextField => true
         _ => false
     }
 }
@@ -202,19 +187,11 @@ priv fn code_like(node: AxNode) -> bool {
     signals >= 2
 }
 
-pub fn continuation_from_document(doc: Document, selected: str, settings: SkipSettings) -> str {
+pub fn continuation_from_document(doc: Document, _selected: str, settings: SkipSettings) -> str {
     let nodes = doc.nodes.view_of()
-    let anchor: u64 = if doc.anchor != std.u64.MAX {
-        doc.anchor
-    } else {
-        if selected.is_empty() { return "" }
-        let flat = flatten_nodes(nodes)
-        let position = find_or(flat, selected, 0)
-        if position == std.u64.MAX { return "" }
-        position + selected.len()
-    }
+    let anchor: u64 = doc.anchor
+    if anchor == std.u64.MAX { return "" }
     let output: Vec<str> = []
-    let last: str = ""
     let cursor: u64 = 0
     let first = true
     for i in 0..nodes.len() {
@@ -225,7 +202,7 @@ pub fn continuation_from_document(doc: Document, selected: str, settings: SkipSe
         cursor = node_end
         first = false
         if node_end <= anchor { continue }
-        if node.hidden || node.offscreen { continue }
+        if node.hidden { continue }
         if has_skipped_parent(nodes, i, settings) || role_is_skip(node.role, settings) { continue }
         if settings.code && code_like(node) { continue }
         let from = if anchor > node_start { anchor - node_start } else { 0 }
@@ -234,9 +211,7 @@ pub fn continuation_from_document(doc: Document, selected: str, settings: SkipSe
         let part: view str = node.text[safe_from..]
         let clean = part.trim()
         if clean.is_empty() { continue }
-        if clean == last { continue }
         output.push(clean.clone())
-        last = clean.clone()
     }
     std.text.join(output, "\n")
 }

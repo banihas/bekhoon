@@ -147,6 +147,26 @@ test "missing continuation point is explicit" {
     assert continuation_from_document(doc, "missing", SkipSettings {}).is_empty()
 }
 
+test "missing anchor does not fall back to text search" {
+    let nodes: Vec<AxNode> = []
+    nodes.push(ax_node(std.u64.MAX, .Paragraph, "selection"))
+    nodes.push(ax_node(std.u64.MAX, .Paragraph, "Following paragraph."))
+    let doc = Document { nodes: move nodes, anchor: std.u64.MAX }
+    assert continuation_from_document(doc, "selection", SkipSettings {}).is_empty()
+}
+
+test "continuation keeps repeated lines and skips text fields" {
+    let nodes: Vec<AxNode> = []
+    nodes.push(ax_node(std.u64.MAX, .Paragraph, "Intro"))
+    nodes.push(ax_node(std.u64.MAX, .Paragraph, "Repeat"))
+    nodes.push(ax_node(std.u64.MAX, .Paragraph, "Repeat"))
+    nodes.push(ax_node(std.u64.MAX, .TextField, "draft@example.com"))
+    nodes.push(ax_node(std.u64.MAX, .Paragraph, "Closing"))
+    let doc = Document { nodes: move nodes, anchor: "Intro\nRepeat".len() }
+    let result = continuation_from_document(doc, "Repeat", SkipSettings {})
+    assert result == "Repeat\nClosing"
+}
+
 test "explicit speech payload omits unsupported voice" {
     let payload = speech_payload(SpeechRequest { model: "qwen/qwen-audio-3.1-tts-next", input: "Hello", voice: "default", response_format: "mp3", omit_voice: true })
     assert payload.contains("\"model\"")

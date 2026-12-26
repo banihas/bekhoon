@@ -414,10 +414,6 @@ priv fn poll_completions(mut s: State) needs { Mac } {
     }
 }
 
-priv fn selected_format(model: Model) -> str {
-    playable_format(model)
-}
-
 priv fn toggle_auto(_value: bool) -> Msg { Msg.ToggleAuto }
 priv fn toggle_continue(_value: bool) -> Msg { Msg.ToggleContinue }
 priv fn toggle_tables(_value: bool) -> Msg { Msg.ToggleTables }
@@ -574,9 +570,11 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                     if model.voices.is_empty() {
                         v.label_styled("Default voice", t.body)
                     } else {
-                        v.row("voices", ui.Box { gap: 6.0 }) { mut v =>
-                            for i in 0..model.voices.len() {
-                                v.button_styled("voice-${i}", if model.voices[i] == s.selected_voice { "✓  ${model.voices[i]}" } else { model.voices[i] }, if model.voices[i] == s.selected_voice { t.selected } else { t.secondary }, Msg.SelectVoice(model.voices[i].clone()))
+                        v.scroll("voice-options", ui.Box { h: .Fixed { pt: 96.0 } }) { mut v =>
+                            v.col("voice-list", ui.Box { gap: 4.0 }) { mut v =>
+                                for i in 0..model.voices.len() {
+                                    v.button_styled("voice-${i}", if model.voices[i] == s.selected_voice { "✓  ${model.voices[i]}" } else { model.voices[i] }, if model.voices[i] == s.selected_voice { t.selected } else { t.secondary }, Msg.SelectVoice(model.voices[i].clone()))
+                                }
                             }
                         }
                     }
@@ -620,11 +618,7 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Mac 
             save_preference_bool("skip_navigation", s.skip.navigation)
         }
         Msg.Read => {
-            if s.reading || Mac.audio_playing() != 0 {
-                stop_active(mut s, "Stopped")
-            } else {
-                start_selection(mut s)
-            }
+            start_selection(mut s)
         }
         Msg.Stop => {
             stop_active(mut s, "Ready")
