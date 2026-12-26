@@ -33,6 +33,17 @@ static int64_t copy_string(NSString *value, uint8_t *out, size_t cap) {
     return (int64_t)n;
 }
 
+static int64_t copy_string_sized(NSString *value, uint8_t *out, size_t cap) {
+    if (!value) return 0;
+    NSData *data = [value dataUsingEncoding:NSUTF8StringEncoding];
+    if (!data) return 0;
+    size_t n = (size_t)[data length];
+    if (n == 0) return 0;
+    if (!out || n > cap) return -(int64_t)n;
+    memcpy(out, [data bytes], n);
+    return (int64_t)n;
+}
+
 static int64_t copy_data(NSData *data, uint8_t *out, size_t cap) {
     if (!data || !out || cap == 0) return 0;
     size_t n = MIN((size_t)[data length], cap);
@@ -123,7 +134,7 @@ int64_t bekhoon_selected_text(uint8_t *out, size_t cap) {
     }
     NSString *value = [(__bridge NSString *)selected copy];
     CFRelease(selected);
-    return copy_string(value, out, cap);
+    return copy_string_sized(value, out, cap);
 }
 
 static NSString *copy_attr_string(AXUIElementRef element, CFStringRef attr) {
@@ -475,7 +486,7 @@ static NSString *normalized_haystack(NSString *text, NSData *boundaries, NSMutab
     return [out copy];
 }
 
-static uint64_t selection_anchor(NSString *selected, NSString *flat, NSData *boundaries, CFRange range, BOOL has_range) {
+static uint64_t selection_anchor(NSString *selected, NSString *flat, NSData *boundaries) {
     if (!selected || selected.length == 0) return UINT64_MAX;
     NSString *needle = normalized_text(selected);
     if (needle.length == 0) return UINT64_MAX;
@@ -491,7 +502,6 @@ static uint64_t selection_anchor(NSString *selected, NSString *flat, NSData *bou
     BOOL found = NO;
     BOOL ambiguous = NO;
     uint64_t best_anchor = UINT64_MAX;
-    NSInteger best_distance = NSIntegerMax;
     for (NSUInteger start = 0; start < hay_length; start++) {
         if (flags[start] != 0 || [haystack characterAtIndex:start] != first) continue;
         NSUInteger h = start;
@@ -515,22 +525,10 @@ static uint64_t selection_anchor(NSString *selected, NSString *flat, NSData *bou
         if (n < needle_length) continue;
         uint64_t anchor = end_offsets[h - 1];
         found = YES;
-        if (!has_range) {
-            if (best_anchor == UINT64_MAX) {
-                best_anchor = anchor;
-            } else if (anchor != best_anchor) {
-                ambiguous = YES;
-            }
-        } else {
-            NSInteger delta = (NSInteger)start - (NSInteger)range.location;
-            NSInteger distance = delta < 0 ? -delta : delta;
-            if (distance < best_distance) {
-                best_distance = distance;
-                best_anchor = anchor;
-                ambiguous = NO;
-            } else if (distance == best_distance && anchor != best_anchor) {
-                ambiguous = YES;
-            }
+        if (best_anchor == UINT64_MAX) {
+            best_anchor = anchor;
+        } else if (anchor != best_anchor) {
+            ambiguous = YES;
         }
     }
     if (!found || ambiguous) return UINT64_MAX;
@@ -558,7 +556,7 @@ static uint64_t compute_anchor(AXUIElementRef focused, NSString *root_value, int
             return (uint64_t)root_text_start + (uint64_t)bytes;
         }
     }
-    return selection_anchor(selected, flat, boundaries, range, has_range);
+    return selection_anchor(selected, flat, boundaries);
 }
 
 int64_t bekhoon_document_text(uint8_t *out, size_t cap) {
@@ -584,7 +582,9 @@ int64_t bekhoon_document_text(uint8_t *out, size_t cap) {
     NSString *header = [NSString stringWithFormat:@"BKD1 %llu\n", (unsigned long long)anchor];
     [packet appendData:[header dataUsingEncoding:NSUTF8StringEncoding]];
     [packet appendData:ctx.records];
-    if ([packet length] == 0 || [packet length] > cap) return 0;
+    size_t packet_len = (size_t)[packet length];
+    if (packet_len == 0) return 0;
+    if (!out || packet_len > cap) return -(int64_t)packet_len;
     return copy_data(packet, out, cap);
 }
 

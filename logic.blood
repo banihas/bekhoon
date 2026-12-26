@@ -1,13 +1,5 @@
 namespace bekhoon
 
-@derive(Copy, Eq)
-pub enum SkipKind {
-    Tables
-    Footers
-    Code
-    Navigation
-}
-
 @derive(Copy)
 pub struct SkipSettings {
     tables: bool = true
@@ -563,14 +555,6 @@ pub fn merge_catalog(audio: Vec<Model>, move pricing: Vec<Model>) -> Vec<Model> 
         if !found { merged.push(move price) }
     }
     merged
-}
-
-pub fn quality_for(model: Model) -> str {
-    model.quality.clone()
-}
-
-pub fn model_cost(model: Model) -> str {
-    model.cost.clone()
 }
 
 pub fn model_index(models: [Model], id: str) -> u64 {

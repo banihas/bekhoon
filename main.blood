@@ -280,7 +280,7 @@ priv fn start_preview(mut s: State) needs { Mac } {
     start_chunks(mut s, move chunks, 1u64, true, "Preview finished", format)
 }
 
-priv fn start_selection(mut s: State) needs { Mac } {
+priv fn start_selection(mut s: State, selected: str) needs { Mac } {
     let permission = Mac.permission() != 0
     s.permission = permission
     if !permission {
@@ -301,7 +301,6 @@ priv fn start_selection(mut s: State) needs { Mac } {
         s.status = "This model has no playable mp3/wav output"
         return
     }
-    let selected = bridge_text(1)
     if selected.trim().is_empty() {
         s.status = "No selected text found"
         return
@@ -319,7 +318,7 @@ priv fn start_selection(mut s: State) needs { Mac } {
     } else {
         let packet = bridge_text(2)
         let doc = parse_document(packet)
-        if document_text_empty(doc) {
+        if document_text_empty(doc) || doc.anchor == std.u64.MAX {
             finish = "Couldn't read the rest of the page"
         } else {
             let tail = continuation_from_document(doc, selected, s.skip)
@@ -617,7 +616,7 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Mac 
             save_preference_bool("skip_navigation", s.skip.navigation)
         }
         Msg.Read => {
-            start_selection(mut s)
+            start_selection(mut s, bridge_text(1))
         }
         Msg.Stop => {
             stop_active(mut s, "Ready")
@@ -670,8 +669,11 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Mac 
             poll_completions(mut s)
             let trigger = Mac.poll_trigger()
             if trigger != 0 && s.auto_read {
-                stop_active(mut s, "")
-                start_selection(mut s)
+                let selected = bridge_text(1)
+                if !selected.trim().is_empty() {
+                    stop_active(mut s, "")
+                    start_selection(mut s, selected)
+                }
             }
             if s.reading && s.awaiting_audio && Mac.audio_playing() == 0 {
                 s.awaiting_audio = false

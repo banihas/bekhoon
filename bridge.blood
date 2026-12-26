@@ -26,15 +26,23 @@ extern service Mac {
 
 pub fn bridge_text(kind: u64) -> str needs { Mac } {
     let capacity: u64 = if kind == 1 { 262144 } else { 2097152 }
-    let buffer = Vec.filled<u8>(capacity, 0)
-    let count = if kind == 1 {
-        Mac.selected_text(mut buffer.items.slice_mut(0, capacity))
-    } else {
-        Mac.document_text(mut buffer.items.slice_mut(0, capacity))
+    loop {
+        let buffer = Vec.filled<u8>(capacity, 0)
+        let count = if kind == 1 {
+            Mac.selected_text(mut buffer.items.slice_mut(0, capacity))
+        } else {
+            Mac.document_text(mut buffer.items.slice_mut(0, capacity))
+        }
+        if count == 0 { return "" }
+        if count < 0 {
+            let required = (0 - count).to_u64()
+            if required == 0 || required == capacity { return "" }
+            capacity = required
+            continue
+        }
+        buffer.truncate(count.to_u64())
+        return buffer.to_str() ?? ""
     }
-    if count <= 0 { return "" }
-    buffer.truncate(count.to_u64())
-    buffer.to_str() ?? ""
 }
 
 pub fn stored_key() -> str needs { Mac } {
