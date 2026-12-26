@@ -97,10 +97,9 @@ priv fn maybe_finish_catalog(mut s: State) needs { Mac } {
             let saved_model = preference_text("model")
             s.selected_model = model_index(s.models.view_of(), saved_model)
             let saved_voice = preference_text("voice")
-            s.selected_voice = if saved_voice.is_empty() {
-                model_voice(s.models[s.selected_model], 0)
-            } else {
-                saved_voice
+            s.selected_voice = resolve_voice(s.models[s.selected_model], saved_voice)
+            if s.selected_voice != saved_voice {
+                save_preference_text("voice", s.selected_voice)
             }
         } else {
             s.selected_model = 0

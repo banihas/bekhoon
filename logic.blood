@@ -161,7 +161,6 @@ priv fn role_is_skip(role: AxRole, settings: SkipSettings) -> bool {
         .Footer | .Header => settings.footers
         .Navigation | .Sidebar | .Menu | .Toolbar => settings.navigation
         .Code => settings.code
-        .TextField => true
         _ => false
     }
 }
@@ -584,6 +583,14 @@ pub fn model_index(models: [Model], id: str) -> u64 {
 pub fn model_voice(model: Model, index: u64) -> str {
     let Some(voice) = model.voices.get_cloned(index) else { return "default" }
     voice
+}
+pub fn resolve_voice(model: Model, saved: str) -> str {
+    if !saved.is_empty() {
+        for voice in model.voices {
+            if voice == saved { return saved.clone() }
+        }
+    }
+    model_voice(model, 0)
 }
 
 priv fn grapheme_floor(text: str, at: u64) -> u64 {

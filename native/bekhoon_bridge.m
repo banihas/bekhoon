@@ -268,6 +268,7 @@ static int32_t role_code(NSString *role, NSString *subrole) {
 typedef struct {
     NSMutableData *records;
     NSMutableString *flat;
+    NSMutableData *boundaries;
     NSMutableArray<NSString *> *text_ancestors;
     uint64_t record_count;
     uint64_t flat_len;
@@ -284,6 +285,10 @@ static BOOL editable_role(NSString *role) {
 
 static uint64_t append_flat(CollectContext *ctx, NSString *text) {
     if (ctx->flat_has_text) {
+        if (ctx->boundaries) {
+            uint64_t boundary = ctx->flat_len;
+            [ctx->boundaries appendBytes:&boundary length:sizeof(boundary)];
+        }
         [ctx->flat appendString:@"\n"];
         ctx->flat_len += 1;
     }
@@ -393,12 +398,9 @@ static NSUInteger utf8_length_at(NSString *text, NSUInteger index, NSUInteger *u
     return bytes;
 }
 
-static NSString *normalized_text(NSString *text, NSMutableData *mapping) {
+static NSString *normalized_text(NSString *text) {
     NSMutableString *out = [NSMutableString string];
     NSCharacterSet *spaces = [NSCharacterSet whitespaceAndNewlineCharacterSet];
-    NSUInteger bytes = 0;
-    NSUInteger put = 0;
-    if (mapping) [mapping appendBytes:&put length:sizeof(put)];
     NSUInteger i = 0;
     NSUInteger length = text.length;
     while (i < length) {
@@ -406,37 +408,136 @@ static NSString *normalized_text(NSString *text, NSMutableData *mapping) {
         if ([spaces characterIsMember:ch]) {
             while (i < length && [spaces characterIsMember:[text characterAtIndex:i]]) {
                 NSUInteger units = 1;
-                bytes += utf8_length_at(text, i, &units);
+                utf8_length_at(text, i, &units);
                 i += units;
             }
-            if (out.length > 0) {
+            if (out.length > 0 && i < length) [out appendString:@" "];
+            continue;
+        }
+        NSUInteger units = 1;
+        utf8_length_at(text, i, &units);
+        [out appendString:[text substringWithRange:NSMakeRange(i, units)]];
+        i += units;
+    }
+    return [out copy];
+}
+
+static NSString *normalized_haystack(NSString *text, NSData *boundaries, NSMutableData *flags, NSMutableData *end_offsets) {
+    NSMutableString *out = [NSMutableString string];
+    NSCharacterSet *spaces = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+    const uint64_t *bounds = boundaries ? (const uint64_t *)boundaries.bytes : NULL;
+    NSUInteger bound_count = boundaries ? boundaries.length / sizeof(uint64_t) : 0;
+    NSUInteger next_bound = 0;
+    NSUInteger i = 0;
+    NSUInteger length = text.length;
+    uint64_t bytes = 0;
+    while (i < length) {
+        BOOL is_boundary = next_bound < bound_count && bounds[next_bound] == bytes;
+        unichar ch = [text characterAtIndex:i];
+        BOOL is_space = !is_boundary && [spaces characterIsMember:ch];
+        if (is_boundary || is_space) {
+            BOOL has_real_space = NO;
+            while (i < length) {
+                ch = [text characterAtIndex:i];
+                BOOL boundary_here = next_bound < bound_count && bounds[next_bound] == bytes;
+                if (boundary_here) {
+                    NSUInteger units = 1;
+                    bytes += utf8_length_at(text, i, &units);
+                    i += units;
+                    next_bound += 1;
+                } else if ([spaces characterIsMember:ch]) {
+                    has_real_space = YES;
+                    NSUInteger units = 1;
+                    bytes += utf8_length_at(text, i, &units);
+                    i += units;
+                } else {
+                    break;
+                }
+            }
+            if (out.length > 0 && i < length) {
                 [out appendString:@" "];
-                if (mapping) [mapping appendBytes:&bytes length:sizeof(bytes)];
-            } else if (mapping) {
-                put = bytes;
-                [mapping replaceBytesInRange:NSMakeRange(0, sizeof(put)) withBytes:&put];
+                uint8_t kind = has_real_space ? 1u : 2u;
+                [flags appendBytes:&kind length:sizeof(kind)];
+                [end_offsets appendBytes:&bytes length:sizeof(bytes)];
             }
             continue;
         }
         NSUInteger units = 1;
         bytes += utf8_length_at(text, i, &units);
         [out appendString:[text substringWithRange:NSMakeRange(i, units)]];
-        if (mapping) {
-            for (NSUInteger k = 0; k < units; k++) {
-                put = bytes;
-                [mapping appendBytes:&put length:sizeof(put)];
-            }
+        uint8_t kind = 0u;
+        for (NSUInteger k = 0; k < units; k++) {
+            [flags appendBytes:&kind length:sizeof(kind)];
+            [end_offsets appendBytes:&bytes length:sizeof(bytes)];
         }
         i += units;
-    }
-    if (out.length > 0 && [out characterAtIndex:out.length - 1] == ' ') {
-        [out deleteCharactersInRange:NSMakeRange(out.length - 1, 1)];
-        if (mapping) [mapping setLength:mapping.length - sizeof(put)];
     }
     return [out copy];
 }
 
-static uint64_t compute_anchor(AXUIElementRef focused, NSString *root_value, int64_t root_text_start, NSMutableString *flat) {
+static uint64_t selection_anchor(NSString *selected, NSString *flat, NSData *boundaries, CFRange range, BOOL has_range) {
+    if (!selected || selected.length == 0) return UINT64_MAX;
+    NSString *needle = normalized_text(selected);
+    if (needle.length == 0) return UINT64_MAX;
+    NSMutableData *flags_data = [NSMutableData data];
+    NSMutableData *end_data = [NSMutableData data];
+    NSString *haystack = normalized_haystack(flat, boundaries, flags_data, end_data);
+    if (haystack.length == 0 || needle.length > haystack.length) return UINT64_MAX;
+    const uint8_t *flags = (const uint8_t *)flags_data.bytes;
+    const uint64_t *end_offsets = (const uint64_t *)end_data.bytes;
+    NSUInteger hay_length = haystack.length;
+    NSUInteger needle_length = needle.length;
+    unichar first = [needle characterAtIndex:0];
+    BOOL found = NO;
+    BOOL ambiguous = NO;
+    uint64_t best_anchor = UINT64_MAX;
+    NSInteger best_distance = NSIntegerMax;
+    for (NSUInteger start = 0; start < hay_length; start++) {
+        if (flags[start] != 0 || [haystack characterAtIndex:start] != first) continue;
+        NSUInteger h = start;
+        NSUInteger n = 0;
+        while (n < needle_length && h < hay_length) {
+            unichar nc = [needle characterAtIndex:n];
+            uint8_t kind = flags[h];
+            if (kind == 2u) {
+                if (nc == ' ') n += 1;
+                h += 1;
+            } else if (kind == 1u) {
+                if (nc != ' ') break;
+                h += 1;
+                n += 1;
+            } else {
+                if ([haystack characterAtIndex:h] != nc) break;
+                h += 1;
+                n += 1;
+            }
+        }
+        if (n < needle_length) continue;
+        uint64_t anchor = end_offsets[h - 1];
+        found = YES;
+        if (!has_range) {
+            if (best_anchor == UINT64_MAX) {
+                best_anchor = anchor;
+            } else if (anchor != best_anchor) {
+                ambiguous = YES;
+            }
+        } else {
+            NSInteger delta = (NSInteger)start - (NSInteger)range.location;
+            NSInteger distance = delta < 0 ? -delta : delta;
+            if (distance < best_distance) {
+                best_distance = distance;
+                best_anchor = anchor;
+                ambiguous = NO;
+            } else if (distance == best_distance && anchor != best_anchor) {
+                ambiguous = YES;
+            }
+        }
+    }
+    if (!found || ambiguous) return UINT64_MAX;
+    return best_anchor;
+}
+
+static uint64_t compute_anchor(AXUIElementRef focused, NSString *root_value, int64_t root_text_start, NSMutableString *flat, NSData *boundaries) {
     if (!focused || flat.length == 0) return UINT64_MAX;
     NSString *selected = copy_attr_string(focused, kAXSelectedTextAttribute);
     CFRange range = {0, 0};
@@ -457,48 +558,7 @@ static uint64_t compute_anchor(AXUIElementRef focused, NSString *root_value, int
             return (uint64_t)root_text_start + (uint64_t)bytes;
         }
     }
-    if (!selected || selected.length == 0) return UINT64_MAX;
-    NSString *needle = normalized_text(selected, nil);
-    if (needle.length == 0) return UINT64_MAX;
-    NSMutableData *mapping = [NSMutableData data];
-    NSString *haystack = normalized_text(flat, mapping);
-    if (haystack.length == 0 || needle.length > haystack.length) return UINT64_MAX;
-    const NSUInteger *offsets = (const NSUInteger *)mapping.bytes;
-    NSUInteger boundary_count = mapping.length / sizeof(NSUInteger);
-    NSRange search = NSMakeRange(0, haystack.length);
-    BOOL found = NO;
-    BOOL ambiguous = NO;
-    uint64_t best_anchor = UINT64_MAX;
-    NSInteger best_distance = NSIntegerMax;
-    while (search.length > 0) {
-        NSRange r = [haystack rangeOfString:needle options:NSLiteralSearch range:search];
-        if (r.location == NSNotFound) break;
-        found = YES;
-        NSUInteger end = NSMaxRange(r);
-        uint64_t anchor = end < boundary_count ? (uint64_t)offsets[end] : UINT64_MAX;
-        if (!has_range) {
-            if (best_anchor == UINT64_MAX) {
-                best_anchor = anchor;
-            } else if (anchor != best_anchor) {
-                ambiguous = YES;
-            }
-        } else {
-            NSInteger delta = (NSInteger)r.location - (NSInteger)range.location;
-            NSInteger distance = delta < 0 ? -delta : delta;
-            if (distance < best_distance) {
-                best_distance = distance;
-                best_anchor = anchor;
-                ambiguous = NO;
-            } else if (distance == best_distance && anchor != best_anchor) {
-                ambiguous = YES;
-            }
-        }
-        NSUInteger next = end > r.location ? end : r.location + 1;
-        if (next >= haystack.length) break;
-        search = NSMakeRange(next, haystack.length - next);
-    }
-    if (!found || ambiguous) return UINT64_MAX;
-    return best_anchor;
+    return selection_anchor(selected, flat, boundaries, range, has_range);
 }
 
 int64_t bekhoon_document_text(uint8_t *out, size_t cap) {
@@ -510,6 +570,7 @@ int64_t bekhoon_document_text(uint8_t *out, size_t cap) {
     CollectContext ctx;
     ctx.records = [NSMutableData data];
     ctx.flat = [NSMutableString string];
+    ctx.boundaries = [NSMutableData data];
     ctx.text_ancestors = [NSMutableArray array];
     ctx.record_count = 0;
     ctx.flat_len = 0;
@@ -517,7 +578,7 @@ int64_t bekhoon_document_text(uint8_t *out, size_t cap) {
     ctx.root_text_start = -1;
     collect_node(focused, &ctx, UINT64_MAX, 0, NO, YES);
     NSString *root_value = copy_attr_string(focused, kAXValueAttribute);
-    uint64_t anchor = compute_anchor(focused, root_value, ctx.root_text_start, ctx.flat);
+    uint64_t anchor = compute_anchor(focused, root_value, ctx.root_text_start, ctx.flat, ctx.boundaries);
     CFRelease(focused);
     NSMutableData *packet = [NSMutableData data];
     NSString *header = [NSString stringWithFormat:@"BKD1 %llu\n", (unsigned long long)anchor];

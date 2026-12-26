@@ -155,16 +155,33 @@ test "missing anchor does not fall back to text search" {
     assert continuation_from_document(doc, "selection", SkipSettings {}).is_empty()
 }
 
-test "continuation keeps repeated lines and skips text fields" {
+test "continuation keeps repeated lines" {
     let nodes: Vec<AxNode> = []
     nodes.push(ax_node(std.u64.MAX, .Paragraph, "Intro"))
     nodes.push(ax_node(std.u64.MAX, .Paragraph, "Repeat"))
     nodes.push(ax_node(std.u64.MAX, .Paragraph, "Repeat"))
-    nodes.push(ax_node(std.u64.MAX, .TextField, "draft@example.com"))
     nodes.push(ax_node(std.u64.MAX, .Paragraph, "Closing"))
     let doc = Document { nodes: move nodes, anchor: "Intro\nRepeat".len() }
     let result = continuation_from_document(doc, "Repeat", SkipSettings {})
     assert result == "Repeat\nClosing"
+}
+
+test "continuation reads focused text field remainder" {
+    let nodes: Vec<AxNode> = []
+    nodes.push(ax_node(std.u64.MAX, .TextField, "Hello world"))
+    let doc = Document { nodes: move nodes, anchor: "Hello".len() }
+    assert continuation_from_document(doc, "Hello", SkipSettings {}) == "world"
+}
+
+test "saved voice is reconciled with selected model" {
+    let voices = parse_models("{\"id\":\"demo/voice\",\"name\":\"Voice\",\"supported_voices\":[\"nova\",\"shimmer\"]}")
+    assert voices.len() == 1
+    assert resolve_voice(voices[0], "shimmer") == "shimmer"
+    assert resolve_voice(voices[0], "old") == "nova"
+    assert resolve_voice(voices[0], "") == "nova"
+    let silent = parse_models("{\"id\":\"demo/silent\",\"name\":\"Silent\"}")
+    assert silent.len() == 1
+    assert resolve_voice(silent[0], "old") == "default"
 }
 
 test "explicit speech payload omits unsupported voice" {
