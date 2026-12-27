@@ -631,7 +631,20 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Mac 
             start_selection(mut s, bridge_text(1))
         }
         Msg.Stop => {
-            stop_active(mut s, "Ready")
+            let status = if !s.permission {
+                "Accessibility permission needed"
+            } else if s.api_key.is_empty() {
+                "No OpenRouter API key configured"
+            } else if s.catalog_pending {
+                "Loading models..."
+            } else if s.models.is_empty() {
+                "No speech models available; press Refresh"
+            } else if s.status == "Audio catalog unavailable; press Refresh" || s.status == "Catalog refresh failed" || s.status == "Pricing unavailable; press Refresh" || s.status == "Catalog refreshed; pricing unavailable" {
+                s.status.clone()
+            } else {
+                "Ready"
+            }
+            stop_active(mut s, status)
         }
         Msg.Preview => {
             start_preview(mut s)
