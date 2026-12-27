@@ -20,6 +20,7 @@ jobs:
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Run Blood checks
         run: |
+          blood pkg update
           blood check
           blood test
           blood lint
