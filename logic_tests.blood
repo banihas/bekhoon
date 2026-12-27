@@ -228,6 +228,10 @@ test "semantic versions order stable and prerelease releases" {
     assert compare_versions(prerelease.unwrap_or(SemVersion { major: 0, minor: 0, patch: 0, prerelease: "" }), stable.unwrap_or(SemVersion { major: 0, minor: 0, patch: 0, prerelease: "" })) < 0
     assert parse_version("1.2").is_none()
     assert parse_version("1.02.3").is_none()
+    assert parse_version("99999999999999999999999999.0.0").is_none()
+    assert parse_version("0.99999999999999999999999999.0").is_none()
+    assert parse_version("0.0.99999999999999999999999999").is_none()
+    assert parse_version("0.0.0-99999999999999999999999999").is_none()
 }
 
 test "GitHub release fixture selects only trusted assets" {
@@ -255,6 +259,11 @@ test "checksum text rejects malformed values and verifies fixture bytes" {
 
 test "release parser rejects untrusted download URLs" {
     let body = "{\"tag_name\":\"v0.3.0\",\"html_url\":\"https://github.com/banihas/bekhoon/releases/tag/v0.3.0\",\"assets\":[{\"name\":\"Bekhoon.zip\",\"browser_download_url\":\"http://example.test/Bekhoon.zip\"},{\"name\":\"Bekhoon.zip.sha256\",\"browser_download_url\":\"https://github.com/banihas/bekhoon/releases/download/v0.3.0/Bekhoon.zip.sha256\"}]}"
+    assert parse_release_payload(body).is_none()
+}
+
+test "release parser rejects overflow version metadata" {
+    let body = "{\"tag_name\":\"v99999999999999999999999999.0.0\",\"html_url\":\"https://github.com/banihas/bekhoon/releases/tag/v99999999999999999999999999.0.0\",\"assets\":[]}" 
     assert parse_release_payload(body).is_none()
 }
 

@@ -75,6 +75,15 @@ priv fn valid_identifier(text: str) -> bool {
     }
     true
 }
+priv fn numeric_identifier(text: str) -> bool {
+    if text.is_empty() { return false }
+    for at in 0..text.len() {
+        let c = text.byte(at)
+        if c < '0' || c > '9' { return false }
+    }
+    true
+}
+
 
 pub fn parse_version(input: str) -> Option<SemVersion> {
     let raw = input.trim()
@@ -94,7 +103,7 @@ pub fn parse_version(input: str) -> Option<SemVersion> {
         let identifiers = prerelease.split(".")
         for identifier in identifiers {
             if !valid_identifier(identifier) { return .None }
-            if decimal(identifier).is_some() && identifier.len() > 1 && identifier.byte(0) == '0' { return .None }
+            if numeric_identifier(identifier) && decimal(identifier).is_none() { return .None }
         }
     }
     .Some(SemVersion { major, minor, patch, prerelease })
