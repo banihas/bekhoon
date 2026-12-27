@@ -1,0 +1,770 @@
+namespace bekhoon
+
+pub enum Msg {
+    ToggleAuto
+    ToggleContinue
+    ToggleTables
+    ToggleFooters
+    ToggleCode
+    ToggleNavigation
+    Read
+    Stop
+    Preview
+    Refresh
+    OpenPermission
+    SelectModel(u64)
+    SelectVoice(str)
+    ApiKey(str)
+    SaveKey
+    ClearKey
+    Tick
+}
+
+pub struct State {
+    auto_read: bool
+    continue_reading: bool
+    skip: SkipSettings
+    permission: bool
+    api_key: str
+    api_key_input: str
+    status: str
+    source: str
+    models: Vec<Model>
+    selected_model: u64
+    selected_voice: str
+    catalog_audio_req: u64 = 0
+    catalog_pricing_req: u64 = 0
+    catalog_audio_body: str = ""
+    catalog_pricing_body: str = ""
+    catalog_audio_done: bool = false
+    catalog_pricing_done: bool = false
+    catalog_pending: bool = false
+    catalog_initial: bool = false
+    reading: bool = false
+    preview: bool = false
+    chunks: Vec<str> = []
+    chunk_index: u64 = 0
+    selection_chunks: u64 = 0
+    synth_req: u64 = 0
+    awaiting_audio: bool = false
+    finish_status: str = ""
+    read_model: str = ""
+    read_voice: str = ""
+    read_format: str = ""
+    read_omit_voice: bool = false
+}
+
+priv fn start_catalog(mut s: State, initial: bool) needs { Mac } {
+    s.catalog_audio_body = ""
+    s.catalog_pricing_body = ""
+    s.catalog_audio_done = false
+    s.catalog_pricing_done = false
+    s.catalog_pending = true
+    s.catalog_initial = initial
+    s.catalog_audio_req = fetch_start("/audio/speech/models", s.api_key, 0u64)
+    if s.catalog_audio_req == 0u64 { s.catalog_audio_done = true }
+    s.catalog_pricing_req = fetch_start("/models?output_modalities=speech", s.api_key, 0u64)
+    if s.catalog_pricing_req == 0u64 { s.catalog_pricing_done = true }
+    if !initial { s.status = "Refreshing models..." }
+    maybe_finish_catalog(mut s)
+}
+
+priv fn maybe_finish_catalog(mut s: State) needs { Mac } {
+    if !s.catalog_pending || !s.catalog_audio_done || !s.catalog_pricing_done { return }
+    s.catalog_pending = false
+    let audio = s.catalog_audio_body.clone()
+    let pricing = s.catalog_pricing_body.clone()
+    let audio_models = parse_models(audio)
+    let pricing_models = parse_models(pricing)
+    let audio_failed = audio_models.is_empty()
+    let pricing_failed = pricing_models.is_empty()
+    let models = if !audio_failed {
+        if !pricing_failed {
+            merge_catalog(audio_models, pricing_models)
+        } else if !s.catalog_initial && !s.models.is_empty() {
+            carry_catalog_metadata(audio_models, s.models.view_of())
+        } else {
+            audio_models
+        }
+    } else if s.catalog_initial || s.models.is_empty() {
+        pricing_models
+    } else {
+        merge_catalog(s.models.clone(), pricing_models)
+    }
+    s.models = models
+    if s.models.is_empty() {
+        s.selected_model = 0
+        s.selected_voice = "default"
+        if !s.reading {
+            if s.catalog_initial {
+                if s.status != "Accessibility permission needed" && s.status != "No OpenRouter API key configured" {
+                    s.status = "No speech models available; press Refresh"
+                }
+            } else {
+                s.status = "Catalog refresh failed"
+            }
+        }
+    } else {
+        let saved_model = preference_text("model")
+        s.selected_model = model_index(s.models.view_of(), saved_model)
+        let resolved_model = s.models[s.selected_model].id.clone()
+        if resolved_model != saved_model {
+            save_preference_text("model", resolved_model)
+        }
+        let saved_voice = preference_text("voice")
+        s.selected_voice = resolve_voice(s.models[s.selected_model], saved_voice)
+        if s.selected_voice != saved_voice {
+            save_preference_text("voice", s.selected_voice)
+        }
+        if !s.reading {
+            if !s.permission {
+                s.status = "Accessibility permission needed"
+            } else if s.api_key.is_empty() {
+                s.status = "No OpenRouter API key configured"
+            } else if audio_failed {
+                if s.catalog_initial {
+                    s.status = "Audio catalog unavailable; press Refresh"
+                } else {
+                    s.status = "Catalog refresh failed"
+                }
+            } else if pricing_failed {
+                if s.catalog_initial {
+                    s.status = "Pricing unavailable; press Refresh"
+                } else {
+                    s.status = "Catalog refreshed; pricing unavailable"
+                }
+            } else if s.catalog_initial {
+                s.status = "Ready"
+            } else {
+                s.status = "Catalog refreshed"
+            }
+        }
+    }
+}
+
+priv fn initial_state() -> State needs { Mac } {
+    let key = stored_key()
+    Mac.register_monitors()
+    let permission = Mac.permission() != 0
+    let status = if !permission {
+        "Accessibility permission needed"
+    } else if key.is_empty() {
+        "No OpenRouter API key configured"
+    } else {
+        "Loading models..."
+    }
+    let s = State {
+        auto_read: preference_bool("auto_read", true),
+        continue_reading: preference_bool("continue_reading", true),
+        skip: SkipSettings {
+            tables: preference_bool("skip_tables", true),
+            footers: preference_bool("skip_footers", true),
+            code: preference_bool("skip_code", true),
+            navigation: preference_bool("skip_navigation", true)
+        },
+        permission,
+        api_key: key,
+        api_key_input: "",
+        status,
+        source: "No selection yet",
+        models: [],
+        selected_model: 0,
+        selected_voice: "default"
+    }
+    start_catalog(mut s, true)
+    s
+}
+
+priv fn refresh_permission(mut s: State) needs { Mac } {
+    let permission = Mac.permission() != 0
+    if permission == s.permission { return }
+    s.permission = permission
+    if s.reading { return }
+    if !permission {
+        s.status = "Accessibility permission needed"
+    } else if s.status == "Accessibility permission needed" {
+        if s.api_key.is_empty() {
+            s.status = "No OpenRouter API key configured"
+        } else if s.catalog_pending {
+            s.status = "Loading models..."
+        } else if s.models.is_empty() {
+            s.status = "No speech models available; press Refresh"
+        } else {
+            s.status = "Ready"
+        }
+    }
+}
+
+priv fn stop_active(mut s: State, status: str) needs { Mac } {
+    Mac.stop_audio()
+    s.synth_req = 0
+    s.reading = false
+    s.awaiting_audio = false
+    s.preview = false
+    s.chunks.clear()
+    s.chunk_index = 0
+    s.selection_chunks = 0
+    s.finish_status = ""
+    s.status = status.clone()
+}
+
+priv fn start_next_chunk(mut s: State) needs { Mac } {
+    if s.chunk_index >= s.chunks.len() {
+        let final_status = if s.finish_status.is_empty() { "Finished reading" } else { s.finish_status.clone() }
+        s.reading = false
+        s.awaiting_audio = false
+        s.synth_req = 0
+        s.preview = false
+        s.chunks.clear()
+        s.chunk_index = 0
+        s.selection_chunks = 0
+        s.finish_status = ""
+        s.status = final_status
+        return
+    }
+    let chunk = s.chunks[s.chunk_index].clone()
+    let payload = speech_payload(SpeechRequest {
+        model: s.read_model.clone(),
+        input: chunk,
+        voice: s.read_voice.clone(),
+        response_format: s.read_format.clone(),
+        omit_voice: s.read_omit_voice
+    })
+    let id = synthesize_start(payload, s.api_key, 1u64)
+    if id == 0 {
+        let failure = if s.preview || s.chunk_index < s.selection_chunks {
+            "OpenRouter synthesis failed (check key, model, or network)"
+        } else {
+            "OpenRouter continuation synthesis failed"
+        }
+        stop_active(mut s, failure)
+        return
+    }
+    s.synth_req = id
+    s.awaiting_audio = false
+    s.status = if s.preview { "Preparing preview..." } else { "Synthesizing..." }
+}
+
+priv fn start_chunks(mut s: State, move chunks: Vec<str>, selection_count: u64, preview: bool, finish_status: str, format: str) needs { Mac } {
+    Mac.stop_audio()
+    s.synth_req = 0
+    s.awaiting_audio = false
+    s.chunks = move chunks
+    s.chunk_index = 0
+    s.selection_chunks = selection_count
+    s.preview = preview
+    s.finish_status = finish_status.clone()
+    let model = s.models[s.selected_model]
+    s.read_model = model.id.clone()
+    s.read_voice = s.selected_voice.clone()
+    s.read_omit_voice = model.voices.is_empty()
+    s.read_format = format.clone()
+    if s.chunks.is_empty() {
+        s.reading = false
+        s.preview = false
+        s.status = if s.finish_status.is_empty() { "Finished reading" } else { s.finish_status.clone() }
+        s.finish_status = ""
+        return
+    }
+    s.reading = true
+    start_next_chunk(mut s)
+}
+
+priv fn start_preview(mut s: State) needs { Mac } {
+    stop_active(mut s, "")
+    if s.api_key.is_empty() {
+        s.status = "Add an OpenRouter API key in Settings"
+        return
+    }
+    if s.models.is_empty() {
+        s.status = if s.catalog_pending { "Loading models..." } else { "No speech models available; press Refresh" }
+        return
+    }
+    let model = s.models[s.selected_model]
+    let format = playable_format(model)
+    if format.is_empty() {
+        s.status = "This model has no playable mp3/wav output"
+        return
+    }
+    let chunks: Vec<str> = []
+    chunks.push("Hello — this is a preview of this voice reading aloud for Bekhoon.")
+    start_chunks(mut s, move chunks, 1u64, true, "Preview finished", format)
+}
+
+priv fn start_selection(mut s: State, selected: str) needs { Mac } {
+    stop_active(mut s, "")
+    let permission = Mac.permission() != 0
+    s.permission = permission
+    if !permission {
+        s.status = "Accessibility permission needed"
+        return
+    }
+    if s.api_key.is_empty() {
+        s.status = "Add an OpenRouter API key in Settings"
+        return
+    }
+    if s.models.is_empty() {
+        s.status = if s.catalog_pending { "Loading models..." } else { "No speech models available; press Refresh" }
+        return
+    }
+    let model = s.models[s.selected_model]
+    let format = playable_format(model)
+    if format.is_empty() {
+        s.status = "This model has no playable mp3/wav output"
+        return
+    }
+    if selected.trim().is_empty() {
+        s.status = "No selected text found"
+        return
+    }
+    let limit = model.max_characters
+    let chunks = chunk_text(selected, limit)
+    if chunks.is_empty() {
+        s.status = "No selected text found"
+        return
+    }
+    let selection_count = chunks.len()
+    let finish = "Finished reading"
+    if !s.continue_reading {
+        finish = "Finished selected text"
+    } else {
+        let packet = bridge_text(2)
+        let doc = parse_document(packet)
+        if document_text_empty(doc) || doc.anchor == std.u64.MAX {
+            finish = "Couldn't read the rest of the page"
+        } else {
+            let tail = continuation_from_document(doc, selected, s.skip)
+            if tail.is_empty() {
+                finish = "Finished selected text; no following page text"
+            } else {
+                let more = chunk_text(tail, limit)
+                for chunk in move more {
+                    chunks.push(chunk)
+                }
+                finish = "Finished reading"
+            }
+        }
+    }
+    start_chunks(mut s, move chunks, selection_count, false, finish, format)
+}
+
+priv fn handle_synth_result(mut s: State, status: i64, len: u64) needs { Mac } {
+    let active_preview = s.preview
+    let in_selection = s.chunk_index < s.selection_chunks
+    let format = s.read_format.clone()
+    s.synth_req = 0
+    if status != 0 || len == 0 {
+        Mac.drop_result()
+        let failure = if active_preview || in_selection {
+            "OpenRouter synthesis failed (check key, model, or network)"
+        } else {
+            "OpenRouter continuation synthesis failed"
+        }
+        stop_active(mut s, failure)
+        return
+    }
+    let buffer = Vec.filled<u8>(len, 0)
+    let n = Mac.take_result(mut buffer.items.slice_mut(0, len))
+    if n <= 0 {
+        stop_active(mut s, "Audio playback failed")
+        return
+    }
+    buffer.truncate(n.to_u64())
+    if !play_audio(buffer.view_of(), format) {
+        stop_active(mut s, "Audio playback failed")
+        return
+    }
+    s.awaiting_audio = true
+    s.source = if s.preview { "Voice preview" } else { "Current selection" }
+    s.status = if s.preview { "Preview playing" } else { "Reading" }
+}
+
+priv fn poll_completions(mut s: State) needs { Mac } {
+    let meta = Vec.filled<i64>(4, 0)
+    loop {
+        let ready = Mac.peek_result(mut meta.items.slice_mut(0, 4))
+        if ready == 0 { break }
+        let id_i = meta[0]
+        let kind_i = meta[1]
+        let status_i = meta[2]
+        let len_i = meta[3]
+        let id = if id_i > 0 { id_i.to_u64() } else { 0u64 }
+        let len = if len_i > 0 { len_i.to_u64() } else { 0u64 }
+        if kind_i == 0 && (id == s.catalog_audio_req || id == s.catalog_pricing_req) {
+            if len > 0 && status_i == 0 {
+                let buffer = Vec.filled<u8>(len, 0)
+                let n = Mac.take_result(mut buffer.items.slice_mut(0, len))
+                let body = if n > 0 {
+                    buffer.truncate(n.to_u64())
+                    buffer.to_str() ?? ""
+                } else {
+                    ""
+                }
+                if id == s.catalog_audio_req {
+                    s.catalog_audio_body = body
+                    s.catalog_audio_done = true
+                } else {
+                    s.catalog_pricing_body = body
+                    s.catalog_pricing_done = true
+                }
+            } else {
+                Mac.drop_result()
+                if id == s.catalog_audio_req {
+                    s.catalog_audio_done = true
+                } else {
+                    s.catalog_pricing_done = true
+                }
+            }
+            maybe_finish_catalog(mut s)
+        } else if kind_i == 1 && s.reading && s.synth_req != 0 && id == s.synth_req {
+            handle_synth_result(mut s, status_i, len)
+        } else {
+            Mac.drop_result()
+        }
+    }
+}
+
+priv fn toggle_auto(_value: bool) -> Msg { Msg.ToggleAuto }
+priv fn toggle_continue(_value: bool) -> Msg { Msg.ToggleContinue }
+priv fn toggle_tables(_value: bool) -> Msg { Msg.ToggleTables }
+priv fn toggle_footers(_value: bool) -> Msg { Msg.ToggleFooters }
+priv fn toggle_code(_value: bool) -> Msg { Msg.ToggleCode }
+priv fn toggle_navigation(_value: bool) -> Msg { Msg.ToggleNavigation }
+
+@derive(Copy)
+priv struct UiTheme {
+    canvas: ui.StyleId
+    panel: ui.StyleId
+    panel_subtle: ui.StyleId
+    primary: ui.StyleId
+    secondary: ui.StyleId
+    toggle_on: ui.StyleId
+    toggle_off: ui.StyleId
+    selected: ui.StyleId
+    field: ui.StyleId
+    title: ui.StyleId
+    body: ui.StyleId
+    muted: ui.StyleId
+    eyebrow: ui.StyleId
+    status: ui.StyleId
+    warning: ui.StyleId
+}
+
+priv fn ui_theme(mut v: ui.View<Msg>) -> UiTheme {
+    let canvas = ui.Color.srgb(18, 19, 22, 1.0)
+    let surface = ui.Color.srgb(27, 29, 34, 1.0)
+    let surface_subtle = ui.Color.srgb(23, 25, 29, 1.0)
+    let field_bg = ui.Color.srgb(14, 16, 20, 1.0)
+    let border = ui.Color.srgb(52, 55, 64, 1.0)
+    let text = ui.Color.srgb(238, 240, 245, 1.0)
+    let muted = ui.Color.srgb(157, 162, 174, 1.0)
+    let indigo = ui.Color.srgb(95, 92, 242, 1.0)
+    let indigo_hover = ui.Color.srgb(116, 113, 255, 1.0)
+    let white = ui.Color.srgb(255, 255, 255, 1.0)
+    let amber = ui.Color.srgb(184, 137, 54, 1.0)
+    let canvas_style = v.style(ui.Style.plain().with_bg(canvas).with_color(text))
+    let panel_style = v.style(ui.Style.plain().with_bg(surface).with_border(1.0, border).with_radius(10.0).with_pad_all(12.0))
+    let subtle_style = v.style(ui.Style.plain().with_bg(surface_subtle).with_border(1.0, border).with_radius(10.0).with_pad_all(12.0))
+    let primary_style = v.style(ui.Style.plain().with_bg(indigo).with_hover_bg(indigo_hover).with_pressed_bg(indigo_hover).with_color(white).with_radius(7.0).with_pad_xy(13.0, 8.0))
+    let secondary_style = v.style(ui.Style.plain().with_bg(surface_subtle).with_hover_bg(surface).with_pressed_bg(surface).with_border(1.0, border).with_color(text).with_radius(7.0).with_pad_xy(12.0, 8.0))
+    let toggle_on_style = v.style(ui.Style.plain().with_bg(indigo).with_hover_bg(indigo_hover).with_pressed_bg(indigo_hover).with_color(white).with_radius(7.0).with_pad_xy(12.0, 8.0))
+    let toggle_off_style = v.style(ui.Style.plain().with_bg(field_bg).with_hover_bg(surface).with_pressed_bg(surface).with_border(1.0, border).with_color(muted).with_radius(7.0).with_pad_xy(12.0, 8.0))
+    let selected_style = v.style(ui.Style.plain().with_bg(ui.Color.srgb(44, 43, 78, 1.0)).with_hover_bg(ui.Color.srgb(53, 51, 92, 1.0)).with_border(1.0, indigo).with_color(text).with_radius(7.0).with_pad_xy(12.0, 8.0))
+    let field_style = v.style(ui.Style.plain().with_bg(field_bg).with_border(1.0, border).with_color(text).with_radius(7.0).with_pad_xy(10.0, 7.0))
+    let title_style = v.style(ui.Style.plain().with_color(text).with_font(ui.Font.sized(16.0, 0)))
+    let body_style = v.style(ui.Style.plain().with_color(text).with_font(ui.Font.sized(12.0, 0)))
+    let muted_style = v.style(ui.Style.plain().with_color(muted).with_font(ui.Font.sized(11.0, 0)))
+    let eyebrow_style = v.style(ui.Style.plain().with_color(muted).with_font(ui.Font.sized(10.0, 0)))
+    let status_style = v.style(ui.Style.plain().with_bg(surface_subtle).with_border(1.0, border).with_color(text).with_radius(6.0).with_pad_xy(9.0, 5.0))
+    let warning_style = v.style(ui.Style.plain().with_bg(ui.Color.srgb(43, 36, 24, 1.0)).with_border(1.0, amber).with_color(text).with_radius(8.0).with_pad_all(12.0))
+    UiTheme { canvas: canvas_style, panel: panel_style, panel_subtle: subtle_style, primary: primary_style, secondary: secondary_style, toggle_on: toggle_on_style, toggle_off: toggle_off_style, selected: selected_style, field: field_style, title: title_style, body: body_style, muted: muted_style, eyebrow: eyebrow_style, status: status_style, warning: warning_style }
+}
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    let t = ui_theme(mut v)
+    v.scroll("main", ui.Box { h: .Fill, style: t.canvas }) { mut v =>
+        v.col("root", ui.Box { gap: 10.0, pad: ui.Insets { left: 14.0, top: 32.0, right: 14.0, bottom: 12.0 }, style: t.canvas }) { mut v =>
+            v.key(.Char { ch: 'r' }, ui.Mods { cmd: true, opt: true }, Msg.Read)
+            v.key(.Hotkey { id: 1u32 }, ui.Mods {}, Msg.Read)
+            v.row("header", ui.Box { gap: 12.0 }) { mut v =>
+                v.col("brand", ui.Box { gap: 2.0 }) { mut v =>
+                    v.label_styled("BEKHOON", t.eyebrow)
+                    v.label_styled("Read aloud, without leaving your flow", t.title)
+                }
+                v.label_styled(s.status, t.status)
+            }
+            v.col("hero", ui.Box { gap: 10.0, style: t.panel }) { mut v =>
+                v.label_styled(if s.source == "No selection yet" { "Ready when you are" } else { s.source }, t.body)
+                v.label_styled("Highlight text in any app, then press Option-Command-R.", t.muted)
+                v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
+                    v.button_styled("read", "▶  Read selection", t.primary, Msg.Read)
+                    v.button_styled("stop", "■  Stop", t.secondary, Msg.Stop)
+                    v.button_styled("refresh", "↻  Refresh", t.secondary, Msg.Refresh)
+                    v.label_styled("⌥⌘R", t.eyebrow)
+                }
+                if !s.permission {
+                    v.col("permission", ui.Box { gap: 8.0, style: t.warning }) { mut v =>
+                        v.label_styled("Accessibility permission needed", t.body)
+                        v.label_styled("Grant access in macOS Privacy & Security to read another app's selection.", t.muted)
+                        v.button_styled("permission", "Open Accessibility Settings", t.secondary, Msg.OpenPermission)
+                    }
+                }
+            }
+            v.col("behavior", ui.Box { gap: 8.0, style: t.panel_subtle }) { mut v =>
+                v.label_styled("READING BEHAVIOR", t.eyebrow)
+                v.label_styled("Keep the useful parts", t.title)
+                v.label_styled("Continuation filters never change text you explicitly selected.", t.muted)
+                v.row("behavior-main", ui.Box { gap: 8.0 }) { mut v =>
+                    v.toggle_styled("auto", if s.auto_read { "✓  Auto-read after selection" } else { "Auto-read after selection" }, s.auto_read, if s.auto_read { t.toggle_on } else { t.toggle_off }, toggle_auto)
+                    v.toggle_styled("continue", if s.continue_reading { "✓  Continue with following page text" } else { "Continue with following page text" }, s.continue_reading, if s.continue_reading { t.toggle_on } else { t.toggle_off }, toggle_continue)
+                }
+                v.label_styled("Skip in automatic continuation", t.eyebrow)
+                v.row("filters", ui.Box { gap: 8.0 }) { mut v =>
+                    v.toggle_styled("tables", if s.skip.tables { "✓  Tables" } else { "Tables" }, s.skip.tables, if s.skip.tables { t.toggle_on } else { t.toggle_off }, toggle_tables)
+                    v.toggle_styled("footers", if s.skip.footers { "✓  Footers" } else { "Footers" }, s.skip.footers, if s.skip.footers { t.toggle_on } else { t.toggle_off }, toggle_footers)
+                    v.toggle_styled("code", if s.skip.code { "✓  Code" } else { "Code" }, s.skip.code, if s.skip.code { t.toggle_on } else { t.toggle_off }, toggle_code)
+                    v.toggle_styled("navigation", if s.skip.navigation { "✓  Navigation" } else { "Navigation" }, s.skip.navigation, if s.skip.navigation { t.toggle_on } else { t.toggle_off }, toggle_navigation)
+                }
+            }
+            v.row("lower", ui.Box { gap: 12.0 }) { mut v =>
+                v.col("account", ui.Box { gap: 8.0, style: t.panel_subtle }) { mut v =>
+                    v.label_styled("ACCOUNT", t.eyebrow)
+                    v.label_styled("OpenRouter", t.title)
+                    v.label_styled("Key stored in macOS Keychain", t.muted)
+                    v.field("api-key", "Replace API key", s.api_key_input, ui.FieldSpec { style: t.field }, { move value => Msg.ApiKey(value) })
+                    v.row("key-actions", ui.Box { gap: 8.0 }) { mut v =>
+                        v.button_styled("save-key", "Save key", t.primary, Msg.SaveKey)
+                        v.button_styled("clear-key", "Clear", t.secondary, Msg.ClearKey)
+                        v.label_styled(if s.api_key.is_empty() { "Not configured" } else { "Configured" }, t.muted)
+                    }
+                }
+                v.col("models", ui.Box { gap: 8.0, style: t.panel }) { mut v =>
+                    v.label_styled("VOICE MODEL", t.eyebrow)
+                    v.label_styled("Choose how Bekhoon sounds", t.title)
+                    if s.models.is_empty() {
+                        v.label_styled(if s.catalog_pending { "Loading OpenRouter models..." } else { "No catalog loaded. Refresh to retry public metadata." }, t.muted)
+                    } else {
+                        v.scroll("model-options", ui.Box { h: .Fixed { pt: 100.0 } }) { mut v =>
+                            v.col("model-list", ui.Box { gap: 4.0 }) { mut v =>
+                                for i in 0..s.models.len() {
+                                    let playable = !playable_format(s.models[i]).is_empty()
+                                    let base = if playable { s.models[i].name } else { "${s.models[i].name}  ·  preview unavailable" }
+                                    v.button_styled("model-${i}", if i == s.selected_model { "✓  ${base}" } else { base }, if i == s.selected_model { t.selected } else { t.secondary }, Msg.SelectModel(i))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !s.models.is_empty() {
+                let model = s.models[s.selected_model]
+                let format = playable_format(model)
+                v.col("details", ui.Box { gap: 8.0, style: t.panel }) { mut v =>
+                    v.label_styled(model.name, t.title)
+                    v.label_styled(model.id, t.muted)
+                    v.row("model-meta", ui.Box { gap: 24.0 }) { mut v =>
+                        v.col("provider", ui.Box { gap: 2.0 }) { mut v =>
+                            v.label_styled("PROVIDER", t.eyebrow)
+                            v.label_styled(model.provider, t.body)
+                        }
+                        v.col("cost", ui.Box { gap: 2.0 }) { mut v =>
+                            v.label_styled("COST", t.eyebrow)
+                            v.label_styled(model.cost, t.body)
+                        }
+                        v.col("quality", ui.Box { gap: 2.0 }) { mut v =>
+                            v.label_styled("QUALITY", t.eyebrow)
+                            v.label_styled(model.quality, t.body)
+                        }
+                    }
+                    v.label_styled("VOICE", t.eyebrow)
+                    if model.voices.is_empty() {
+                        v.label_styled("Default voice", t.body)
+                    } else {
+                        v.scroll("voice-options", ui.Box { h: .Fixed { pt: 96.0 } }) { mut v =>
+                            v.col("voice-list", ui.Box { gap: 4.0 }) { mut v =>
+                                for i in 0..model.voices.len() {
+                                    v.button_styled("voice-${i}", if model.voices[i] == s.selected_voice { "✓  ${model.voices[i]}" } else { model.voices[i] }, if model.voices[i] == s.selected_voice { t.selected } else { t.secondary }, Msg.SelectVoice(model.voices[i].clone()))
+                                }
+                            }
+                        }
+                    }
+                    if format.is_empty() {
+                        v.label_styled("Preview unavailable: no mp3/wav output is published for this model.", t.muted)
+                    } else {
+                        v.button_styled("preview", "▷  Preview selected voice", t.primary, Msg.Preview)
+                    }
+                    v.label_styled("mp3/wav preferred · PCM-only models are marked non-previewable", t.muted)
+                    v.label_styled("Privacy: selected and continuation text is sent to OpenRouter for synthesis; it is not stored locally.", t.muted)
+                }
+            }
+        }
+    }
+}
+
+priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Mac } {
+    match move msg {
+        Msg.ToggleAuto => {
+            s.auto_read = !s.auto_read
+            save_preference_bool("auto_read", s.auto_read)
+        }
+        Msg.ToggleContinue => {
+            s.continue_reading = !s.continue_reading
+            save_preference_bool("continue_reading", s.continue_reading)
+        }
+        Msg.ToggleTables => {
+            s.skip.tables = !s.skip.tables
+            save_preference_bool("skip_tables", s.skip.tables)
+        }
+        Msg.ToggleFooters => {
+            s.skip.footers = !s.skip.footers
+            save_preference_bool("skip_footers", s.skip.footers)
+        }
+        Msg.ToggleCode => {
+            s.skip.code = !s.skip.code
+            save_preference_bool("skip_code", s.skip.code)
+        }
+        Msg.ToggleNavigation => {
+            s.skip.navigation = !s.skip.navigation
+            save_preference_bool("skip_navigation", s.skip.navigation)
+        }
+        Msg.Read => {
+            start_selection(mut s, bridge_text(1))
+        }
+        Msg.Stop => {
+            let status = if !s.permission {
+                "Accessibility permission needed"
+            } else if s.api_key.is_empty() {
+                "No OpenRouter API key configured"
+            } else if s.catalog_pending {
+                "Loading models..."
+            } else if s.models.is_empty() {
+                "No speech models available; press Refresh"
+            } else if s.status == "Audio catalog unavailable; press Refresh" || s.status == "Catalog refresh failed" || s.status == "Pricing unavailable; press Refresh" || s.status == "Catalog refreshed; pricing unavailable" {
+                s.status.clone()
+            } else {
+                "Ready"
+            }
+            stop_active(mut s, status)
+        }
+        Msg.Preview => {
+            start_preview(mut s)
+        }
+        Msg.Refresh => {
+            start_catalog(mut s, false)
+        }
+        Msg.OpenPermission => Mac.open_privacy_settings()
+        Msg.SelectModel(index) => {
+            if index < s.models.len() {
+                s.selected_model = index
+                s.selected_voice = model_voice(s.models[index], 0)
+                save_preference_text("model", s.models[index].id)
+                save_preference_text("voice", s.selected_voice)
+            }
+        }
+        Msg.SelectVoice(voice) => {
+            s.selected_voice = voice
+            save_preference_text("voice", s.selected_voice)
+        }
+        Msg.ApiKey(key) => {
+            s.api_key_input = key
+            s.status = if s.api_key_input.is_empty() { "Enter a replacement API key" } else { "Replacement ready to save" }
+        }
+        Msg.SaveKey => {
+            if s.api_key_input.is_empty() {
+                s.status = if s.api_key.is_empty() { "Enter an OpenRouter API key" } else { "Enter a replacement or press Clear" }
+            } else if persist_key(s.api_key_input) {
+                s.api_key = s.api_key_input
+                s.api_key_input = ""
+                s.status = "API key saved"
+            } else {
+                s.status = "Couldn't save API key to Keychain"
+            }
+        }
+        Msg.ClearKey => {
+            if persist_key("") {
+                s.api_key = ""
+                s.api_key_input = ""
+                s.status = "API key cleared"
+            } else {
+                s.status = "Couldn't clear API key from Keychain"
+            }
+        }
+        Msg.Tick => {
+            refresh_permission(mut s)
+            poll_completions(mut s)
+            let trigger = Mac.poll_trigger()
+            if trigger != 0 && s.auto_read {
+                let selected = bridge_text(1)
+                if !selected.trim().is_empty() {
+                    start_selection(mut s, selected)
+                }
+            }
+            if s.reading && s.awaiting_audio && Mac.audio_playing() == 0 {
+                s.awaiting_audio = false
+                s.chunk_index += 1
+                start_next_chunk(mut s)
+            }
+            cmds.after(std.time.millis(100), Msg.Tick)
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { Mac, ui.WindowHost } {
+        let r = ui.app.Runner.open<ui.app.Main, Msg>()
+        defer r.close()
+        let state = initial_state()
+        let opened = false
+        let clean = true
+        defer { if !clean { r.abort_turn() } }
+        while !r.should_exit() {
+            clean = false
+            r.sh.clear()
+            r.sh.window(ui.app.MAIN, "Bekhoon", 760.0, 820.0)
+            r.reconcile_windows()
+            if !opened {
+                if !r.is_open(ui.app.MAIN) { clean = true; return 2u8 }
+                opened = true
+                let _ = r.with_window(ui.app.MAIN, { mut sh =>
+                    let _ = sh.register_hotkey(1u32, 15u32, ui.Mods { cmd: true, opt: true })
+                })
+                let _ = r.send(mut state, ui.app.MAIN, Msg.Tick, { mut s, move msg, mut cmds => update(mut s, move msg, mut cmds) })
+            }
+            let pump = r.begin_pre_shell()
+            loop {
+                match move pump {
+                    .Done => {
+                        if r.is_post_route() { break }
+                        if r.check_quit_after_step() { clean = true; return 0u8 }
+                        let qp = r.maybe_queue_quit()
+                        if !(qp is .Done) {
+                            pump = move qp
+                            continue
+                        }
+                        r.reconcile_wakes()
+                        r.begin_post_route()
+                        pump = r.poll_and_begin_route()
+                    }
+                    .Draw { slot } => {
+                        let leased = r.take_slot(slot)
+                        if move leased is .Some(lw) {
+                            defer r.restore_slot(slot, move lw)
+                            draw(state, mut lw.session.scene.draft)
+                        }
+                        pump = r.after_draw()
+                    }
+                    .On { slot, msg } => {
+                        let sink = r.begin_on_any(slot)
+                        update(mut state, move msg, mut sink)
+                        pump = r.end_on_any(slot, move sink)
+                    }
+                    .ShellChange { .. } => {
+                        pump = .Done
+                    }
+                }
+            }
+            clean = true
+        }
+        0u8
+    }
+}

@@ -1,0 +1,220 @@
+namespace bekhoon
+
+test "catalog parser reads saved endpoint fixtures" {
+    provide { std.sys.Host } {
+        let audio = std.sys.Fs.read_text("fixtures/test_catalog.json")?
+        let pricing = std.sys.Fs.read_text("fixtures/test_pricing.json")?
+        let audio_models = parse_models(audio)
+        let pricing_models = parse_models(pricing)
+        assert audio_models.len() == 1
+        assert audio_models[0].voices.len() == 2
+        assert audio_models[0].formats.len() == 2
+        assert audio_models[0].max_characters == 4000
+        assert pricing_models.len() == 2
+        let merged = merge_catalog(audio_models, move pricing_models)
+        assert merged.len() == 2
+        assert merged[0].cost.contains("1M characters")
+        assert merged[0].quality.contains("1412")
+        assert merged[0].quality.contains("rank 2")
+    }
+}
+
+test "saved live catalogs parse voices, formats, units and playability" {
+    provide { std.sys.Host } {
+        let audio = std.sys.Fs.read_text("fixtures/audio_speech_models.json")?
+        let pricing = std.sys.Fs.read_text("fixtures/speech_models.json")?
+        let audio_models = parse_models(audio)
+        let pricing_models = parse_models(pricing)
+        assert audio_models.len() > 0
+        assert pricing_models.len() > 0
+        let qwen_index = model_index(audio_models.view_of(), "qwen/qwen-audio-3.1-tts-next")
+        assert audio_models[qwen_index].id == "qwen/qwen-audio-3.1-tts-next"
+        assert audio_models[qwen_index].voices.is_empty()
+        assert audio_models[qwen_index].formats.contains("mp3")
+        assert audio_models[qwen_index].formats.contains("wav")
+        let fish_index = model_index(audio_models.view_of(), "fish-audio/s3-pro")
+        assert audio_models[fish_index].id == "fish-audio/s3-pro"
+        assert audio_models[fish_index].voices.is_empty()
+        let heygen_index = model_index(audio_models.view_of(), "heygen/heygen-voice-1-turbo")
+        assert audio_models[heygen_index].id == "heygen/heygen-voice-1-turbo"
+        assert audio_models[heygen_index].formats.len() == 1
+        assert playable_format(audio_models[heygen_index]).is_empty()
+        let default_index = model_index(audio_models.view_of(), "resembleai/chatterbox-multilingual")
+        assert audio_models[default_index].voices.len() == 1
+        assert playable_format(audio_models[default_index]) == "mp3"
+        let merged = merge_catalog(audio_models, move pricing_models)
+        assert merged.len() > 0
+        let merged_qwen = model_index(merged.view_of(), "qwen/qwen-audio-3.1-tts-next")
+        assert merged[merged_qwen].cost.contains("input tokens")
+        assert !merged[merged_qwen].cost.contains("characters")
+    }
+}
+
+test "pricing keeps metering units explicit" {
+    assert cost_for("elevenlabs/eleven-flash-v2.5", "0.00004", "0") == "$40.0 / 1M characters"
+    assert cost_for("google/gemini-tts", "0.0000005", "0.000009") == "$0.5 / 1M input tokens + $9.0 / 1M output tokens"
+    assert cost_for("bytedance/seed-tts", "0", "0.00003") == "$0.00003 / second (est.)"
+    assert cost_for("demo/free", "0", "0") == "Free"
+}
+
+test "quality without benchmark is honest" {
+    let body = "{\"id\":\"demo/unrated\",\"name\":\"Unrated\"}"
+    let models = parse_models(body)
+    assert models.len() == 1
+    assert models[0].quality == "Not benchmarked"
+}
+
+test "sentence chunking preserves order and limits" {
+    let source = "First sentence ends here. Second sentence is longer and keeps its order. Final."
+    let chunks = chunk_text(source, 32)
+    assert chunks.len() >= 3
+    for chunk in chunks {
+        assert chunk.len() <= 32
+    }
+    let joined = std.text.join(chunks, " ")
+    assert joined.contains("First sentence")
+    assert joined.contains("Second sentence")
+    assert joined.ends_with("Final.")
+}
+
+test "chunking respects unicode boundaries and character limits" {
+    let source = std.text.with_capacity(4200)
+    source.push("a")
+    source.push(std.text.repeat("é", 2000))
+    let chunks = chunk_text(source, 1800)
+    assert chunks.len() >= 2
+    let total_chars: u64 = 0
+    for chunk in chunks {
+        assert std.text.char_count(chunk) <= 1800
+        total_chars += std.text.char_count(chunk)
+    }
+    assert total_chars == 2001
+}
+
+test "document packet parses roles, flags and anchor" {
+    let packet = "BKD1 7\n6 8 18446744073709551615 10\nfixed text\n13 1 0 4\nfoot\n"
+    let doc = parse_document(packet)
+    assert doc.anchor == 7
+    assert doc.nodes.len() == 2
+    assert doc.nodes[0].role == AxRole.StaticText
+    assert doc.nodes[0].dom_hint.contains("code")
+    assert doc.nodes[0].text == "fixed text"
+    assert doc.nodes[1].role == AxRole.Footer
+    assert doc.nodes[1].hidden
+    assert doc.nodes[1].parent == 0
+    assert doc.nodes[1].text == "foot"
+}
+
+test "continuation skips configured AX regions" {
+    let nodes = []
+    nodes.push(ax_node(std.u64.MAX, .Root, ""))
+    nodes.push(ax_node(0, .Paragraph, "Selected paragraph."))
+    nodes.push(ax_node(0, .Table, "Pricing table"))
+    nodes.push(ax_node(2, .Cell, "Cell one"))
+    nodes.push(ax_node(0, .Footer, "Footer boilerplate"))
+    nodes.push(ax_node(4, .Paragraph, "Footer child"))
+    nodes.push(AxNode { parent: 0, role: .Paragraph, text: "function noisy() { return x; }", dom_hint: "code" })
+    nodes.push(ax_node(0, .Navigation, "Navigation"))
+    nodes.push(ax_node(7, .Link, "Home"))
+    nodes.push(ax_node(0, .Paragraph, "Normal continuation."))
+    let anchor = "Selected paragraph.".len()
+    let doc = Document { nodes: move nodes, anchor }
+    let result = continuation_from_document(doc, "Selected paragraph.", SkipSettings {})
+    assert result.contains("Normal continuation.")
+    assert !result.contains("Cell one")
+    assert !result.contains("Footer child")
+    assert !result.contains("function noisy")
+    assert !result.contains("Home")
+}
+
+test "continuation uses selection anchor instead of first occurrence" {
+    let nodes = []
+    nodes.push(ax_node(std.u64.MAX, .Paragraph, "selection"))
+    nodes.push(ax_node(std.u64.MAX, .Paragraph, "earlier copy"))
+    nodes.push(ax_node(std.u64.MAX, .Paragraph, "selection"))
+    nodes.push(ax_node(std.u64.MAX, .Paragraph, "Following paragraph."))
+    let anchor = "selection".len() + 1 + "earlier copy".len() + 1 + "selection".len()
+    let doc = Document { nodes: move nodes, anchor }
+    let result = continuation_from_document(doc, "selection", SkipSettings {})
+    assert result == "Following paragraph."
+    assert !result.contains("earlier copy")
+}
+
+test "missing continuation point is explicit" {
+    let nodes: Vec<AxNode> = []
+    nodes.push(ax_node(std.u64.MAX, .Paragraph, "A document"))
+    let doc = Document { nodes: move nodes, anchor: std.u64.MAX }
+    assert continuation_from_document(doc, "missing", SkipSettings {}).is_empty()
+}
+
+test "missing anchor does not fall back to text search" {
+    let nodes: Vec<AxNode> = []
+    nodes.push(ax_node(std.u64.MAX, .Paragraph, "selection"))
+    nodes.push(ax_node(std.u64.MAX, .Paragraph, "Following paragraph."))
+    let doc = Document { nodes: move nodes, anchor: std.u64.MAX }
+    assert continuation_from_document(doc, "selection", SkipSettings {}).is_empty()
+}
+
+test "continuation keeps repeated lines" {
+    let nodes: Vec<AxNode> = []
+    nodes.push(ax_node(std.u64.MAX, .Paragraph, "Intro"))
+    nodes.push(ax_node(std.u64.MAX, .Paragraph, "Repeat"))
+    nodes.push(ax_node(std.u64.MAX, .Paragraph, "Repeat"))
+    nodes.push(ax_node(std.u64.MAX, .Paragraph, "Closing"))
+    let doc = Document { nodes: move nodes, anchor: "Intro\nRepeat".len() }
+    let result = continuation_from_document(doc, "Repeat", SkipSettings {})
+    assert result == "Repeat\nClosing"
+}
+
+test "continuation reads focused text field remainder" {
+    let nodes: Vec<AxNode> = []
+    nodes.push(ax_node(std.u64.MAX, .TextField, "Hello world"))
+    let doc = Document { nodes: move nodes, anchor: "Hello".len() }
+    assert continuation_from_document(doc, "Hello", SkipSettings {}) == "world"
+}
+
+test "saved voice is reconciled with selected model" {
+    let voices = parse_models("{\"id\":\"demo/voice\",\"name\":\"Voice\",\"supported_voices\":[\"nova\",\"shimmer\"]}")
+    assert voices.len() == 1
+    assert resolve_voice(voices[0], "shimmer") == "shimmer"
+    assert resolve_voice(voices[0], "old") == "nova"
+    assert resolve_voice(voices[0], "") == "nova"
+    let silent = parse_models("{\"id\":\"demo/silent\",\"name\":\"Silent\"}")
+    assert silent.len() == 1
+    assert resolve_voice(silent[0], "old") == "default"
+}
+
+test "explicit speech payload omits unsupported voice" {
+    let payload = speech_payload(SpeechRequest { model: "qwen/qwen-audio-3.1-tts-next", input: "Hello", voice: "default", response_format: "mp3", omit_voice: true })
+    assert payload.contains("\"model\"")
+    assert payload.contains("\"input\":\"Hello\"")
+    assert payload.contains("\"response_format\":\"mp3\"")
+    assert !payload.contains("\"voice\"")
+}
+
+test "speech payload escapes user text" {
+    let payload = speech_payload(SpeechRequest { model: "demo/voice", input: "say \"hi\"\nnow", voice: "nova", response_format: "wav", omit_voice: false })
+    assert payload.contains("\\\"hi\\\"")
+    assert payload.contains("\\n")
+    assert payload.contains("\"voice\":\"nova\"")
+}
+
+test "speech payload escapes JSON control characters" {
+    let input = "a\tb\rc\u{0008}d\u{000C}e\u{0001}f"
+    let payload = speech_payload(SpeechRequest { model: "demo/voice", input, voice: "nova", response_format: "wav", omit_voice: false })
+    assert payload.contains("a\\tb\\rc\\bd\\fe\\u0001f")
+}
+
+test "refresh without pricing keeps prior metadata for matching audio models" {
+    provide { std.sys.Host } {
+        let audio = std.sys.Fs.read_text("fixtures/test_catalog.json")?
+        let pricing = std.sys.Fs.read_text("fixtures/test_pricing.json")?
+        let previous = merge_catalog(parse_models(audio), parse_models(pricing))
+        let fresh = parse_models(audio)
+        let carried = carry_catalog_metadata(fresh, previous)
+        assert carried.len() == 1
+        assert carried[0].cost.contains("1M characters")
+        assert carried[0].quality.contains("1412")
+        assert carried[0].quality.contains("rank 2")
+    }
+}
