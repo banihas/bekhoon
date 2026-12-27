@@ -10,6 +10,13 @@ trap 'rm -rf "$TMP"; pkill -TERM -f "$APP/Contents/MacOS/Bekhoon" 2>/dev/null ||
 /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist" | grep -Fx '0.2.1' >/dev/null
 open -n "$APP"
 sleep 2
+osascript -l JavaScript <<'JXA'
+const se = Application('System Events');
+const p = se.processes.byName('Bekhoon');
+const w = p.windows()[0];
+w.position = [484, 99];
+p.frontmost = true;
+JXA
 
 read_tables() {
     osascript -l JavaScript 2>&1 <<'JXA'
