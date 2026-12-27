@@ -564,9 +564,13 @@ static uint64_t selection_anchor(NSString *selected, NSString *flat, NSData *bou
     NSUInteger hay_length = haystack.length;
     NSUInteger needle_length = needle.length;
     unichar first = [needle characterAtIndex:0];
+    NSCharacterSet *word_chars = [NSCharacterSet alphanumericCharacterSet];
     BOOL found = NO;
     BOOL ambiguous = NO;
     uint64_t best_anchor = UINT64_MAX;
+    BOOL word_found = NO;
+    BOOL word_ambiguous = NO;
+    uint64_t word_anchor = UINT64_MAX;
     for (NSUInteger start = 0; start < hay_length; start++) {
         if (flags[start] != 0 || [haystack characterAtIndex:start] != first) continue;
         NSUInteger h = start;
@@ -595,6 +599,20 @@ static uint64_t selection_anchor(NSString *selected, NSString *flat, NSData *bou
         } else if (anchor != best_anchor) {
             ambiguous = YES;
         }
+        BOOL left_boundary = start == 0 || ![word_chars characterIsMember:[haystack characterAtIndex:start - 1]];
+        BOOL right_boundary = h >= hay_length || ![word_chars characterIsMember:[haystack characterAtIndex:h]];
+        if (left_boundary && right_boundary) {
+            word_found = YES;
+            if (word_anchor == UINT64_MAX) {
+                word_anchor = anchor;
+            } else if (anchor != word_anchor) {
+                word_ambiguous = YES;
+            }
+        }
+    }
+    if (word_found) {
+        if (word_ambiguous) return UINT64_MAX;
+        return word_anchor;
     }
     if (!found || ambiguous) return UINT64_MAX;
     return best_anchor;
