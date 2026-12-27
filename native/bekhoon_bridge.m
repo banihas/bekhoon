@@ -11,7 +11,11 @@
 // copies data across explicit byte buffers; it never logs selected text or keys.
 static AVAudioPlayer *g_player = nil;
 static id g_mouse_monitor = nil;
+static id g_local_pointer_monitor = nil;
+static uint64_t g_ui_host = 0;
 static id g_activate_observer = nil;
+
+extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
 static pid_t g_last_external_pid = 0;
 static _Atomic int g_triggered = 0;
 static BOOL g_mouse_down = NO;
@@ -798,7 +802,7 @@ uint64_t bekhoon_update_check_start(void) {
     request.HTTPMethod = @"GET";
     request.timeoutInterval = 30.0;
     [request setValue:@"application/vnd.github+json" forHTTPHeaderField:@"Accept"];
-    [request setValue:@"Bekhoon/0.2.0 (+https://github.com/banihas/bekhoon)" forHTTPHeaderField:@"User-Agent"];
+    [request setValue:@"Bekhoon/0.2.1 (+https://github.com/banihas/bekhoon)" forHTTPHeaderField:@"User-Agent"];
     NSURLSessionDataTask *task = [http_session() dataTaskWithRequest:request
         completionHandler:^(NSData *data, NSURLResponse *raw, NSError *error) {
             int64_t status = -1;
@@ -1075,6 +1079,73 @@ int64_t bekhoon_get_string(const uint8_t *key, size_t key_len, uint8_t *out, siz
     return [value isKindOfClass:[NSString class]] ? copy_string((NSString *)value, out, cap) : 0;
 }
 
+static uint32_t pointer_mods(NSEventModifierFlags flags) {
+    uint32_t mods = 0;
+    if (flags & NSEventModifierFlagCommand) mods |= 1u;
+    if (flags & NSEventModifierFlagShift) mods |= 2u;
+    if (flags & NSEventModifierFlagOption) mods |= 4u;
+    if (flags & NSEventModifierFlagControl) mods |= 8u;
+    return mods;
+}
+
+static NSView *pointer_view(NSWindow *window) {
+    if (!window || !window.contentView) return nil;
+    Class metal_class = NSClassFromString(@"UiMetalView");
+    if (!metal_class) return window.contentView;
+    for (NSView *view in window.contentView.subviews) {
+        if ([view isKindOfClass:metal_class]) return view;
+    }
+    return window.contentView;
+}
+
+static BOOL post_pointer_event(NSEvent *event) {
+    if (!event || !event.window || g_ui_host == 0) return NO;
+    NSView *view = pointer_view(event.window);
+    NSPoint point = [view convertPoint:event.locationInWindow fromView:nil];
+    int64_t x = (int64_t)lround(point.x * 16.0);
+    int64_t y = (int64_t)lround(point.y * 16.0);
+    uint32_t mods = pointer_mods(event.modifierFlags);
+    switch (event.type) {
+        case NSEventTypeLeftMouseDown:
+            return blood_ui_post_event(g_ui_host, 4u, mods, x, y) != 0;
+        case NSEventTypeLeftMouseUp:
+            return blood_ui_post_event(g_ui_host, 5u, mods, x, y) != 0;
+        case NSEventTypeScrollWheel: {
+            double unit = event.hasPreciseScrollingDeltas ? 16.0 : 640.0;
+            int64_t dx = (int64_t)lround(event.scrollingDeltaX * unit);
+            int64_t dy = (int64_t)lround(event.scrollingDeltaY * unit);
+            if (dx == 0 && dy == 0) return YES;
+            return blood_ui_post_event(g_ui_host, 3u, mods, x, y) != 0 &&
+                   blood_ui_post_event(g_ui_host, 6u, mods, dx, dy) != 0;
+        }
+        default:
+            return NO;
+    }
+}
+
+static NSEvent *forward_local_pointer_event(NSEvent *event) {
+    if (!event || !event.window || g_ui_host == 0) return event;
+    BOOL pointer = event.type == NSEventTypeLeftMouseDown ||
+                   event.type == NSEventTypeLeftMouseUp ||
+                   event.type == NSEventTypeScrollWheel;
+    if (!pointer) return event;
+    if (event.type == NSEventTypeLeftMouseDown && !event.window.isKeyWindow) {
+        [event.window makeKeyAndOrderFront:nil];
+        [NSApp activateIgnoringOtherApps:YES];
+    }
+    return post_pointer_event(event) ? nil : event;
+}
+
+int64_t bekhoon_set_ui_host(uint64_t host) {
+    g_ui_host = host;
+    if (!g_local_pointer_monitor) {
+        NSEventMask mask = NSEventMaskLeftMouseDown | NSEventMaskLeftMouseUp | NSEventMaskScrollWheel;
+        g_local_pointer_monitor = [NSEvent addLocalMonitorForEventsMatchingMask:mask handler:^NSEvent *(NSEvent *event) {
+            return forward_local_pointer_event(event);
+        }];
+    }
+    return g_local_pointer_monitor ? 1 : 0;
+}
 void bekhoon_set_string(const uint8_t *key, size_t key_len, const uint8_t *value, size_t value_len) {
     NSString *name = preference_key(key, key_len);
     NSString *text = string_from_bytes(value, value_len);
