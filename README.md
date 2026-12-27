@@ -1,6 +1,6 @@
 # Bekhoon
 
-Bekhoon is a native macOS read-aloud utility written in Blood 0.0.23. Select text in Safari, Chrome, Arc, Firefox, TextEdit, Notes, Mail, or another Accessibility-enabled app, then press **Option-Command-R**. The app can also auto-read when a pointer selection gesture changes the highlighted text, and has explicit Read/Stop controls.
+Bekhoon is a native macOS read-aloud utility written in Blood 0.0.25. Select text in Safari, Chrome, Arc, Firefox, TextEdit, Notes, Mail, or another Accessibility-enabled app, then press **Option-Command-R**. The app can also auto-read when a pointer selection gesture changes the highlighted text, and has explicit Read/Stop controls.
 
 Selected text is synthesized with OpenRouter's `POST /api/v1/audio/speech`. A best-effort Accessibility tree walk extracts text after the selection for continuation. Automatic continuation can skip tables, footers/headers, code blocks, and navigation/sidebar chrome. Explicitly selected text is never filtered.
 
@@ -8,7 +8,7 @@ Selected text is synthesized with OpenRouter's `POST /api/v1/audio/speech`. A be
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
-blood pkg lock
+blood pkg update
 blood check
 blood test
 blood lint
