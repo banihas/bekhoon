@@ -208,19 +208,6 @@ priv fn stop_active(mut s: State, status: str) needs { Mac } {
     s.status = status.clone()
 }
 
-priv fn fail_reading(mut s: State, status: str) needs { Mac } {
-    Mac.stop_audio()
-    s.synth_req = 0
-    s.reading = false
-    s.awaiting_audio = false
-    s.preview = false
-    s.chunks.clear()
-    s.chunk_index = 0
-    s.selection_chunks = 0
-    s.finish_status = ""
-    s.status = status.clone()
-}
-
 priv fn start_next_chunk(mut s: State) needs { Mac } {
     if s.chunk_index >= s.chunks.len() {
         let final_status = if s.finish_status.is_empty() { "Finished reading" } else { s.finish_status.clone() }
@@ -250,7 +237,7 @@ priv fn start_next_chunk(mut s: State) needs { Mac } {
         } else {
             "OpenRouter continuation synthesis failed"
         }
-        fail_reading(mut s, failure)
+        stop_active(mut s, failure)
         return
     }
     s.synth_req = id
@@ -373,18 +360,18 @@ priv fn handle_synth_result(mut s: State, status: i64, len: u64) needs { Mac } {
         } else {
             "OpenRouter continuation synthesis failed"
         }
-        fail_reading(mut s, failure)
+        stop_active(mut s, failure)
         return
     }
     let buffer = Vec.filled<u8>(len, 0)
     let n = Mac.take_result(mut buffer.items.slice_mut(0, len))
     if n <= 0 {
-        fail_reading(mut s, "Audio playback failed")
+        stop_active(mut s, "Audio playback failed")
         return
     }
     buffer.truncate(n.to_u64())
     if !play_audio(buffer.view_of(), format) {
-        fail_reading(mut s, "Audio playback failed")
+        stop_active(mut s, "Audio playback failed")
         return
     }
     s.awaiting_audio = true
