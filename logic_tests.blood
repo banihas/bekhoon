@@ -209,9 +209,9 @@ test "refresh without pricing keeps prior metadata for matching audio models" {
     provide { std.sys.Host } {
         let audio = std.sys.Fs.read_text("fixtures/test_catalog.json")?
         let pricing = std.sys.Fs.read_text("fixtures/test_pricing.json")?
+        let previous = merge_catalog(parse_models(audio), parse_models(pricing))
         let fresh = parse_models(audio)
-        let previous = merge_catalog(fresh.clone(), parse_models(pricing))
-        let carried = carry_catalog_metadata(fresh, previous.view_of())
+        let carried = carry_catalog_metadata(fresh, previous)
         assert carried.len() == 1
         assert carried[0].cost.contains("1M characters")
         assert carried[0].quality.contains("1412")
