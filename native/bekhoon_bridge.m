@@ -1173,6 +1173,9 @@ static void bekhoon_window_send_event(id self, SEL selector, NSEvent *event) {
     if (g_original_window_send_event) g_original_window_send_event(self, selector, event);
 }
 
+static NSWindow *bekhoon_main_window(void);
+static void update_pointer_window_rect(NSWindow *window);
+
 static uint32_t pointer_mods_from_cg_flags(CGEventFlags flags) {
     uint32_t mods = 0;
     if (flags & kCGEventFlagMaskCommand) mods |= 1u;
@@ -1184,7 +1187,10 @@ static uint32_t pointer_mods_from_cg_flags(CGEventFlags flags) {
 
 static BOOL post_screen_pointer_event(CGEventType type, CGEventRef event) {
     CGPoint point = CGEventGetLocation(event);
-    if (g_ui_host == 0 || !CGRectContainsPoint(g_pointer_window_rect, point) ||
+    NSWindow *window = bekhoon_main_window();
+    if (g_ui_host == 0 || !window || !NSApp.isActive || !window.isKeyWindow) return NO;
+    update_pointer_window_rect(window);
+    if (!CGRectContainsPoint(g_pointer_window_rect, point) ||
         point.y < g_pointer_window_rect.origin.y + 32.0) return NO;
     int64_t x = (int64_t)lround((point.x - g_pointer_window_rect.origin.x) * 16.0);
     int64_t y = (int64_t)lround((point.y - g_pointer_window_rect.origin.y) * 16.0);
@@ -1203,6 +1209,7 @@ static BOOL post_screen_pointer_event(CGEventType type, CGEventRef event) {
 
 static CGEventRef pointer_tap_callback(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *ctx) {
     (void)proxy; (void)ctx;
+    if (g_pointer_tap_listen_only) return event;
     if (type == kCGEventLeftMouseDown || type == kCGEventLeftMouseUp || type == kCGEventScrollWheel) {
         BOOL forwarded = post_screen_pointer_event(type, event);
         if (forwarded) {
@@ -1211,7 +1218,7 @@ static CGEventRef pointer_tap_callback(CGEventTapProxy proxy, CGEventType type, 
                     [NSApp activateIgnoringOtherApps:YES];
                 });
             }
-            return g_pointer_tap_listen_only ? event : NULL;
+            return NULL;
         }
     }
     return event;
@@ -1234,6 +1241,15 @@ static void update_pointer_window_rect(NSWindow *window) {
     CGRect screen_frame = screen.frame;
     g_pointer_window_rect = CGRectMake(frame.origin.x,
         CGRectGetMaxY(screen_frame) - CGRectGetMaxY(frame), frame.size.width, frame.size.height);
+}
+
+static void observe_pointer_window(NSWindow *window) {
+    if (!window || g_pointer_window_observer) return;
+    g_pointer_window_observer = [[NSNotificationCenter defaultCenter]
+        addObserverForName:nil object:window queue:nil
+        usingBlock:^(__unused NSNotification *note) {
+            update_pointer_window_rect(window);
+        }];
 }
 
 static BOOL install_pointer_tap(NSWindow *window) {
@@ -1276,20 +1292,12 @@ int64_t bekhoon_set_ui_host(uint64_t host) {
     g_ui_host = host;
     NSWindow *window = bekhoon_main_window();
     BOOL tap_ok = install_pointer_tap(window);
-    if (window && !g_pointer_window_observer) {
-        g_pointer_window_observer = [[NSNotificationCenter defaultCenter]
-            addObserverForName:NSWindowDidMoveNotification object:window queue:nil
-            usingBlock:^(__unused NSNotification *note) { update_pointer_window_rect(window); }];
-    }
+    observe_pointer_window(window);
     if (!tap_ok) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
             NSWindow *late_window = bekhoon_main_window();
             install_pointer_tap(late_window);
-            if (late_window && !g_pointer_window_observer) {
-                g_pointer_window_observer = [[NSNotificationCenter defaultCenter]
-                    addObserverForName:NSWindowDidMoveNotification object:late_window queue:nil
-                    usingBlock:^(__unused NSNotification *note) { update_pointer_window_rect(late_window); }];
-            }
+            observe_pointer_window(late_window);
         });
     }
     BOOL hook_ok = install_window_event_hook();
