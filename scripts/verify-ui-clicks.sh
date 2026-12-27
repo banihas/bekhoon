@@ -3,7 +3,7 @@ set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
 APP=${1:-"$ROOT/Bekhoon.app"}
-PROOF=${2:-/Users/Banihas/firstmate/data/bekhoon-fix-clicks/bekhoon-ui-click-proof.png}
+PROOF=${2:-"$ROOT/bekhoon-ui-click-proof.png"}
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/bekhoon-ui-click.XXXXXX")
 trap 'rm -rf "$TMP"; pkill -TERM -f "$APP/Contents/MacOS/Bekhoon" 2>/dev/null || true' EXIT
 
