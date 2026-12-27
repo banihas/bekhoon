@@ -1102,6 +1102,8 @@ static BOOL post_pointer_event(NSEvent *event) {
     if (!event || !event.window || g_ui_host == 0) return NO;
     NSView *view = pointer_view(event.window);
     NSPoint point = [view convertPoint:event.locationInWindow fromView:nil];
+    // Blood's UI coordinates use a top-left origin; AppKit views use bottom-left.
+    point.y = NSHeight(view.bounds) - point.y;
     int64_t x = (int64_t)lround(point.x * 16.0);
     int64_t y = (int64_t)lround(point.y * 16.0);
     uint32_t mods = pointer_mods(event.modifierFlags);
