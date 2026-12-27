@@ -13,6 +13,11 @@ static id g_mouse_monitor = nil;
 static id g_activate_observer = nil;
 static pid_t g_last_external_pid = 0;
 static _Atomic int g_triggered = 0;
+static BOOL g_mouse_down = NO;
+static BOOL g_up_pending = NO;
+static BOOL g_gesture_changed = NO;
+
+static void refresh_gesture_baseline(void);
 
 static NSMutableArray *g_results = nil;
 static NSLock *g_results_lock = nil;
@@ -90,6 +95,10 @@ static void install_workspace_observer(void) {
         queue:[NSOperationQueue mainQueue]
         usingBlock:^(NSNotification *note) {
             remember_external_app(note.userInfo[NSWorkspaceApplicationKey]);
+            if (g_mouse_down || g_up_pending) {
+                g_gesture_changed = NO;
+                refresh_gesture_baseline();
+            }
         }];
 }
 
@@ -147,6 +156,62 @@ static NSString *copy_attr_string(AXUIElementRef element, CFStringRef attr) {
     }
     CFRelease(value);
     return result;
+}
+
+typedef struct {
+    BOOL has_selection;
+    pid_t pid;
+    BOOL has_range;
+    CFRange range;
+    NSUInteger text_hash;
+    NSUInteger text_length;
+} BKSelectionToken;
+
+static BKSelectionToken g_gesture_before;
+
+static BKSelectionToken selection_token(void) {
+    BKSelectionToken token;
+    memset(&token, 0, sizeof(token));
+    AXUIElementRef focused = focused_element();
+    if (!focused) return token;
+    if (secure_element(focused)) {
+        CFRelease(focused);
+        return token;
+    }
+    pid_t pid = 0;
+    if (AXUIElementGetPid(focused, &pid) == kAXErrorSuccess) token.pid = pid;
+    NSString *selected = copy_attr_string(focused, kAXSelectedTextAttribute);
+    CFTypeRef range_value = NULL;
+    CFRange range = {0, 0};
+    BOOL has_range = NO;
+    if (AXUIElementCopyAttributeValue(focused, kAXSelectedTextRangeAttribute, &range_value) == kAXErrorSuccess &&
+        range_value && CFGetTypeID(range_value) == AXValueGetTypeID()) {
+        if (AXValueGetValue((AXValueRef)range_value, kAXValueCFRangeType, &range)) {
+            has_range = range.location >= 0 && range.length >= 0;
+        }
+    }
+    if (range_value) CFRelease(range_value);
+    CFRelease(focused);
+    if (!selected) return token;
+    token.has_selection = selected.length > 0;
+    token.text_hash = selected.hash;
+    token.text_length = selected.length;
+    token.has_range = has_range;
+    token.range = range;
+    return token;
+}
+
+static BOOL same_selection(BKSelectionToken a, BKSelectionToken b) {
+    if (a.has_selection != b.has_selection) return NO;
+    if (!a.has_selection) return YES;
+    if (a.pid != b.pid || a.text_length != b.text_length || a.text_hash != b.text_hash) return NO;
+    if (a.has_range != b.has_range) return NO;
+    if (a.has_range && (a.range.location != b.range.location || a.range.length != b.range.length)) return NO;
+    return YES;
+}
+
+static void refresh_gesture_baseline(void) {
+    g_gesture_before = selection_token();
 }
 
 static BOOL bool_attr(AXUIElementRef element, CFStringRef attr) {
@@ -797,15 +862,41 @@ void bekhoon_set_string(const uint8_t *key, size_t key_len, const uint8_t *value
 int64_t bekhoon_register_monitors(void) {
     install_workspace_observer();
     if (!g_mouse_monitor) {
-        NSEventMask mask = NSEventMaskLeftMouseUp;
+        NSEventMask mask = NSEventMaskLeftMouseDown | NSEventMaskLeftMouseUp;
         g_mouse_monitor = [NSEvent addGlobalMonitorForEventsMatchingMask:mask handler:^(NSEvent *event) {
-            (void)event;
-            atomic_store_explicit(&g_triggered, 1, memory_order_release);
+            if (event.type == NSEventTypeLeftMouseDown) {
+                g_mouse_down = YES;
+                g_up_pending = NO;
+                g_gesture_changed = NO;
+                refresh_gesture_baseline();
+            } else if (event.type == NSEventTypeLeftMouseUp) {
+                g_mouse_down = NO;
+                g_up_pending = YES;
+            }
         }];
     }
     return 1;
 }
 
 int64_t bekhoon_poll_trigger(void) {
+    if (g_mouse_down && ([NSEvent pressedMouseButtons] & 1) != 0) {
+        if (!same_selection(selection_token(), g_gesture_before)) {
+            g_gesture_changed = YES;
+        }
+        return atomic_exchange_explicit(&g_triggered, 0, memory_order_acq_rel);
+    }
+    if (g_mouse_down) {
+        g_mouse_down = NO;
+        g_up_pending = YES;
+    }
+    if (g_up_pending) {
+        g_up_pending = NO;
+        BKSelectionToken current = selection_token();
+        BOOL changed = g_gesture_changed || !same_selection(current, g_gesture_before);
+        g_gesture_changed = NO;
+        if (current.has_selection && changed) {
+            atomic_store_explicit(&g_triggered, 1, memory_order_release);
+        }
+    }
     return atomic_exchange_explicit(&g_triggered, 0, memory_order_acq_rel);
 }

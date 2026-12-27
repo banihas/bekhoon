@@ -1,6 +1,6 @@
 # Bekhoon
 
-Bekhoon is a native macOS read-aloud utility written in Blood 0.0.23. Select text in Safari, Chrome, Arc, Firefox, TextEdit, Notes, Mail, or another Accessibility-enabled app, then press **Option-Command-R**. The app can also react to mouse-up selection events and has explicit Read/Stop controls.
+Bekhoon is a native macOS read-aloud utility written in Blood 0.0.23. Select text in Safari, Chrome, Arc, Firefox, TextEdit, Notes, Mail, or another Accessibility-enabled app, then press **Option-Command-R**. The app can also auto-read when a pointer selection gesture changes the highlighted text, and has explicit Read/Stop controls.
 
 Selected text is synthesized with OpenRouter's `POST /api/v1/audio/speech`. A best-effort Accessibility tree walk extracts text after the selection for continuation. Automatic continuation can skip tables, footers/headers, code blocks, and navigation/sidebar chrome. Explicitly selected text is never filtered.
 
@@ -48,7 +48,7 @@ Safari/WebKit generally exposes an `AXWebArea` subtree; Chromium-family browsers
 
 Pure Blood continuation classification consumes those structured AX records and handles table/grid/row/cell, landmark footer/header/navigation/sidebar/menu/toolbar roles, hidden flags, and code hints. Code is skipped only with a direct `Code`/DOM hint, monospaced signal, or conservative combinations of braces, `=>`, `function`/`def`/`const`, and semicolon/parenthesis patterns. Ordinary prose containing one symbol is not skipped. Chromium and Safari may not expose DOM class lists or font metadata consistently, so code detection is explicitly best-effort.
 
-The Option-Command-R hotkey is registered as a routed UI hotkey, the global mouse-up monitor is registered by the native shim, and periodic audio/request polling runs from one explicit tick timer. When the in-app controls bring Bekhoon forward, selection queries target the last active external app. Bekhoon never reads from its own window. Continuation starts from the AX selection range when the focused root exposes a string value; otherwise it uses a unique whitespace-normalized selection match across structured node boundaries, and ambiguous matches produce no continuation. If the host does not expose a matching document, only the selection is read and the status says `Couldn't read the rest of the page`.
+The Option-Command-R hotkey is registered as a routed UI hotkey, global left mouse down/up monitors are registered by the native shim and only trigger auto-read when that gesture changes the current selection (app, range, or text), and periodic audio/request polling runs from one explicit tick timer. When the in-app controls bring Bekhoon forward, selection queries target the last active external app. Bekhoon never reads from its own window. Continuation starts from the AX selection range when the focused root exposes a string value; otherwise it uses a unique whitespace-normalized selection match across structured node boundaries, and ambiguous matches produce no continuation. If the host does not expose a matching document, only the selection is read and the status says `Couldn't read the rest of the page`.
 
 ## Tests and fixtures
 
