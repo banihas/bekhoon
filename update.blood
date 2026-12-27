@@ -58,7 +58,9 @@ priv fn decimal(text: str) -> Option<u64> {
     for at in 0..text.len() {
         let digit = text.byte(at)
         if digit < '0' || digit > '9' { return .None }
-        value = value * 10 + (digit - '0').to_u64()
+        let numeric = (digit - '0').to_u64()
+        if value > (std.u64.MAX - numeric) / 10u64 { return .None }
+        value = value * 10u64 + numeric
     }
     .Some(value)
 }
