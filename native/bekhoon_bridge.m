@@ -5,6 +5,7 @@
 #import <Security/Security.h>
 #import <dispatch/dispatch.h>
 #import <stdatomic.h>
+#import <unistd.h>
 
 // Product state remains in Blood. This shim owns only short-lived OS handles and
 // copies data across explicit byte buffers; it never logs selected text or keys.
@@ -747,6 +748,209 @@ uint64_t bekhoon_fetch_start(const uint8_t *path, size_t path_len, const uint8_t
 uint64_t bekhoon_synthesize_start(const uint8_t *body, size_t body_len, const uint8_t *key, size_t key_len, uint64_t kind) {
     NSData *json = [NSData dataWithBytes:body length:body_len];
     return start_http_request(@"POST", @"/audio/speech", string_from_bytes(key, key_len), json, kind);
+}
+
+static BOOL trusted_release_url(NSString *url) {
+    return [url hasPrefix:@"https://github.com/banihas/bekhoon/releases/download/"] &&
+        ![url containsString:@".."] && ![url containsString:@"\\"];
+}
+
+static uint64_t start_absolute_request(NSString *url_string, uint64_t kind) {
+    results_init();
+    uint64_t req_id = g_next_request_id++;
+    if (!trusted_release_url(url_string)) {
+        store_result(req_id, (int64_t)kind, -400, nil);
+        return req_id;
+    }
+    NSURL *url = [NSURL URLWithString:url_string];
+    if (!url || ![url.scheme isEqualToString:@"https"] || ![url.host isEqualToString:@"github.com"]) {
+        store_result(req_id, (int64_t)kind, -400, nil);
+        return req_id;
+    }
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
+    request.HTTPMethod = @"GET";
+    request.timeoutInterval = 60.0;
+    [request setValue:@"application/octet-stream" forHTTPHeaderField:@"Accept"];
+    NSURLSessionDataTask *task = [http_session() dataTaskWithRequest:request
+        completionHandler:^(NSData *data, NSURLResponse *raw, NSError *error) {
+            int64_t status = -1;
+            NSData *payload = nil;
+            if (!error && [raw isKindOfClass:[NSHTTPURLResponse class]]) {
+                NSInteger code = [(NSHTTPURLResponse *)raw statusCode];
+                if (code >= 200 && code < 300) {
+                    status = 0;
+                    payload = data ? [data copy] : [NSData data];
+                } else {
+                    status = (int64_t)code;
+                }
+            }
+            store_result(req_id, (int64_t)kind, status, payload);
+        }];
+    [task resume];
+    return req_id;
+}
+
+uint64_t bekhoon_update_check_start(void) {
+    results_init();
+    uint64_t req_id = g_next_request_id++;
+    NSURL *url = [NSURL URLWithString:@"https://api.github.com/repos/banihas/bekhoon/releases/latest"];
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
+    request.HTTPMethod = @"GET";
+    request.timeoutInterval = 30.0;
+    [request setValue:@"application/vnd.github+json" forHTTPHeaderField:@"Accept"];
+    [request setValue:@"Bekhoon/0.2.0 (+https://github.com/banihas/bekhoon)" forHTTPHeaderField:@"User-Agent"];
+    NSURLSessionDataTask *task = [http_session() dataTaskWithRequest:request
+        completionHandler:^(NSData *data, NSURLResponse *raw, NSError *error) {
+            int64_t status = -1;
+            NSData *payload = nil;
+            if (!error && [raw isKindOfClass:[NSHTTPURLResponse class]]) {
+                NSInteger code = [(NSHTTPURLResponse *)raw statusCode];
+                if (code >= 200 && code < 300) {
+                    status = 0;
+                    payload = data ? [data copy] : [NSData data];
+                } else {
+                    status = (int64_t)code;
+                }
+            }
+            store_result(req_id, 2, status, payload);
+        }];
+    [task resume];
+    return req_id;
+}
+
+uint64_t bekhoon_update_download_start(const uint8_t *url, size_t url_len, uint64_t kind) {
+    return start_absolute_request(string_from_bytes(url, url_len), kind);
+}
+
+static void install_result(uint64_t request_id, int64_t status, NSString *message) {
+    NSData *data = message ? [message dataUsingEncoding:NSUTF8StringEncoding] : [NSData data];
+    store_result(request_id, 5, status, data);
+}
+
+static BOOL run_ditto(NSString *archive, NSString *destination) {
+    NSTask *task = [NSTask new];
+    task.launchPath = @"/usr/bin/ditto";
+    task.arguments = @[@"-x", @"-k", archive, destination];
+    task.standardOutput = [NSFileHandle fileHandleWithNullDevice];
+    task.standardError = [NSFileHandle fileHandleWithNullDevice];
+    @try {
+        [task launch];
+        [task waitUntilExit];
+    } @catch (__unused NSException *exception) {
+        return NO;
+    }
+    return task.terminationStatus == 0;
+}
+
+static void install_update(uint64_t request_id, NSData *archive, NSString *expected_version) {
+    @autoreleasepool {
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSString *bundle = [NSBundle mainBundle].bundlePath;
+        if (!bundle || ![bundle.pathExtension.lowercaseString isEqualToString:@"app"]) {
+            install_result(request_id, -400, @"Bekhoon must run from a .app bundle to install updates.");
+            return;
+        }
+        NSString *parent = [bundle stringByDeletingLastPathComponent];
+        if (access(parent.fileSystemRepresentation, W_OK) != 0 || ![fm isWritableFileAtPath:parent]) {
+            install_result(request_id, -403, @"The current Bekhoon.app location is not writable.");
+            return;
+        }
+        NSString *root = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"Bekhoon-update-%@", [NSUUID UUID].UUIDString]];
+        NSString *extract = [root stringByAppendingPathComponent:@"extract"];
+        NSString *archive_path = [root stringByAppendingPathComponent:@"Bekhoon.zip"];
+        NSError *error = nil;
+        if (![fm createDirectoryAtPath:extract withIntermediateDirectories:YES attributes:nil error:&error] ||
+            ![archive writeToFile:archive_path options:NSDataWritingAtomic error:&error]) {
+            [fm removeItemAtPath:root error:nil];
+            install_result(request_id, -500, @"Could not stage the downloaded update.");
+            return;
+        }
+        if (!run_ditto(archive_path, extract)) {
+            [fm removeItemAtPath:root error:nil];
+            install_result(request_id, -422, @"The update archive could not be extracted.");
+            return;
+        }
+        NSString *candidate = [extract stringByAppendingPathComponent:@"Bekhoon.app"];
+        BOOL candidate_is_directory = NO;
+        if (![fm fileExistsAtPath:candidate isDirectory:&candidate_is_directory] || !candidate_is_directory) {
+            [fm removeItemAtPath:root error:nil];
+            install_result(request_id, -422, @"The update archive must contain Bekhoon.app at its root.");
+            return;
+        }
+        NSString *plist_path = [candidate stringByAppendingPathComponent:@"Contents/Info.plist"];
+        NSDictionary *plist = [NSDictionary dictionaryWithContentsOfFile:plist_path];
+        if (![plist[@"CFBundleIdentifier"] isEqualToString:@"com.banihas.bekhoon"] ||
+            ![plist[@"CFBundleShortVersionString"] isEqualToString:expected_version]) {
+            [fm removeItemAtPath:root error:nil];
+            install_result(request_id, -422, @"The downloaded bundle identity or version did not match the release.");
+            return;
+        }
+        NSString *helper = [root stringByAppendingPathComponent:@"install.sh"];
+        NSString *script = @"#!/bin/sh\nset -eu\nold=$1\nnew=$2\nroot=$3\npid=$4\nwhile kill -0 \"$pid\" 2>/dev/null; do sleep 0.1; done\nbackup=\"${old}.bekhoon-backup.$$\"\nif ! /bin/mv \"$old\" \"$backup\"; then /bin/rm -rf \"$root\"; exit 1; fi\nif /bin/mv \"$new\" \"$old\"; then /bin/rm -rf \"$backup\" \"$root\"; /usr/bin/open \"$old\"; exit 0; fi\n/bin/rm -rf \"$old\"\n/bin/mv \"$backup\" \"$old\"\n/bin/rm -rf \"$root\"\nexit 1\n";
+        if (![script writeToFile:helper atomically:YES encoding:NSUTF8StringEncoding error:&error] ||
+            ![fm setAttributes:@{NSFilePosixPermissions: @0755} ofItemAtPath:helper error:&error]) {
+            [fm removeItemAtPath:root error:nil];
+            install_result(request_id, -500, @"Could not prepare the update installer.");
+            return;
+        }
+        NSTask *task = [NSTask new];
+        task.launchPath = @"/bin/sh";
+        task.arguments = @[helper, bundle, candidate, root, [NSString stringWithFormat:@"%d", getpid()]];
+        task.standardOutput = [NSFileHandle fileHandleWithNullDevice];
+        task.standardError = [NSFileHandle fileHandleWithNullDevice];
+        @try {
+            [task launch];
+        } @catch (__unused NSException *exception) {
+            [fm removeItemAtPath:root error:nil];
+            install_result(request_id, -500, @"Could not start the detached update installer.");
+            return;
+        }
+        install_result(request_id, 0, @"Update installer ready.");
+    }
+}
+
+uint64_t bekhoon_update_install_start(const uint8_t *zip, size_t zip_len, const uint8_t *version, size_t version_len) {
+    results_init();
+    uint64_t req_id = g_next_request_id++;
+    NSData *archive = zip && zip_len > 0 ? [NSData dataWithBytes:zip length:zip_len] : nil;
+    NSString *expected = string_from_bytes(version, version_len);
+    if (!archive || expected.length == 0) {
+        install_result(req_id, -400, @"The verified update archive was empty.");
+        return req_id;
+    }
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        install_update(req_id, archive, expected);
+    });
+    return req_id;
+}
+
+int64_t bekhoon_bundle_version(uint8_t *out, size_t cap) {
+    return copy_string([NSBundle mainBundle].infoDictionary[@"CFBundleShortVersionString"], out, cap);
+}
+
+int64_t bekhoon_update_last_check(void) {
+    return (int64_t)[[NSUserDefaults standardUserDefaults] doubleForKey:@"updates.lastCheck"];
+}
+
+void bekhoon_update_set_last_check(void) {
+    [[NSUserDefaults standardUserDefaults] setDouble:[[NSDate date] timeIntervalSince1970] forKey:@"updates.lastCheck"];
+}
+
+int64_t bekhoon_update_now(void) {
+    return (int64_t)[[NSDate date] timeIntervalSince1970];
+}
+
+void bekhoon_open_release_url(const uint8_t *url, size_t url_len) {
+    NSString *value = string_from_bytes(url, url_len);
+    if ([value hasPrefix:@"https://github.com/banihas/bekhoon/releases/"]) {
+        [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:value]];
+    }
+}
+
+void bekhoon_terminate(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[NSApplication sharedApplication] terminate:nil];
+    });
 }
 
 int64_t bekhoon_peek_result(int64_t *meta, size_t meta_len) {

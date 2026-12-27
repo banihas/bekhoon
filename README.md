@@ -20,6 +20,30 @@ open Bekhoon.app
 
 Grant **System Settings → Privacy & Security → Accessibility → Bekhoon**. The app's Accessibility button opens the corresponding settings pane. A signed `.app` is required: running a bare Blood binary causes macOS to attribute Accessibility permission to the terminal instead.
 
+## Updates
+
+The **Updates** area shows the installed version, an **Automatically check for updates** preference (on by default), and the current check state. Automatic checks run at launch and no more than once every 24 hours while Bekhoon is running. **Check for Updates** always performs a check, regardless of that preference.
+
+Checks use the latest GitHub Release endpoint for this repository. A missing release (HTTP 404) is reported as **No published release yet**, not as an error. Network failures, API rate limits, malformed release JSON, missing assets, and invalid URLs remain readable errors. When a newer semantic version is found, Bekhoon names it and offers **Release notes** and an explicit **Update & Relaunch** action. It never replaces the running app without that click.
+
+A release must publish both assets:
+
+- `Bekhoon.zip`: a zip whose root contains `Bekhoon.app`.
+- `Bekhoon.zip.sha256`: lowercase hexadecimal SHA-256 for the zip.
+
+Only HTTPS asset URLs from this repository's release download path are accepted. Before installation Bekhoon downloads to a temporary directory, verifies the checksum, extracts with `ditto`, and verifies the bundle identifier and version. A detached helper waits for Bekhoon to exit, atomically swaps the bundle with rollback on failure, and relaunches it. Keychain and `NSUserDefaults` data live outside the bundle and are preserved. Updates are intentionally rejected when the app is not running from a writable `.app` bundle.
+
+Because releases are ad-hoc signed, macOS may require granting **Accessibility** to Bekhoon again after an update.
+
+## Publishing a release
+
+1. Bump the version in both `package.blood` and `resources/Info.plist` (`CFBundleShortVersionString` and `CFBundleVersion`).
+2. Run `blood check`, `blood test`, `blood lint`, `blood build`, and `scripts/build-app.sh`.
+3. Commit the version bump and release changes.
+4. Tag the commit as `vX.Y.Z` and push that tag. Do not upload assets manually: `.github/workflows/release.yml` verifies the tag, builds the app, creates `Bekhoon.zip` and `Bekhoon.zip.sha256`, and creates the GitHub Release.
+
+The release workflow runs on macOS 15 arm64 and fails if the tag, `package.blood`, and built `Info.plist` versions differ. Pull requests and pushes run the same Blood checks through `.github/workflows/ci.yml`.
+
 ## Settings and privacy
 
 - OpenRouter API keys are stored in the macOS Keychain under service `com.banihas.bekhoon.openrouter`; they are not logged, passed on a command line, or committed.

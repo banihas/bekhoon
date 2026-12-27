@@ -7,10 +7,14 @@ pub enum Msg {
     ToggleFooters
     ToggleCode
     ToggleNavigation
+    ToggleUpdates
     Read
     Stop
     Preview
     Refresh
+    CheckUpdates
+    Update
+    OpenRelease
     OpenPermission
     SelectModel(u64)
     SelectVoice(str)
@@ -52,6 +56,22 @@ pub struct State {
     read_voice: str = ""
     read_format: str = ""
     read_omit_voice: bool = false
+    update_auto_check: bool
+    update_current_version: str
+    update_status: UpdateStatus
+    update_version: str = ""
+    update_notes_url: str = ""
+    update_zip_url: str = ""
+    update_checksum_url: str = ""
+    update_error: str = ""
+    update_checksum: str = ""
+    update_check_req: u64 = 0
+    update_zip_req: u64 = 0
+    update_checksum_req: u64 = 0
+    update_install_req: u64 = 0
+    update_zip_done: bool = false
+    update_checksum_done: bool = false
+    update_zip: Vec<u8> = []
 }
 
 priv fn start_catalog(mut s: State, initial: bool) needs { Mac } {
@@ -142,8 +162,67 @@ priv fn maybe_finish_catalog(mut s: State) needs { Mac } {
     }
 }
 
+priv fn update_fail(mut s: State, message: str) {
+    s.update_status = update_transition(s.update_status, UpdateEvent.Failed)
+    s.update_error = message.clone()
+    s.update_check_req = 0
+    s.update_zip_req = 0
+    s.update_checksum_req = 0
+    s.update_install_req = 0
+    s.update_zip_done = false
+    s.update_checksum_done = false
+    s.update_zip.clear()
+    s.update_checksum = ""
+}
+
+priv fn start_update_check(mut s: State) needs { Mac } {
+    if s.update_check_req != 0 || s.update_install_req != 0 { return }
+    s.update_status = update_transition(s.update_status, UpdateEvent.CheckStarted)
+    s.update_error = ""
+    let request = Mac.update_check_start()
+    if request == 0 {
+        update_fail(mut s, "Couldn't start the GitHub update check")
+    } else {
+        s.update_check_req = request
+        Mac.update_set_last_check()
+    }
+}
+
+priv fn start_update_download(mut s: State) needs { Mac } {
+    if s.update_status != UpdateStatus.UpdateAvailable || s.update_zip_req != 0 || s.update_install_req != 0 { return }
+    s.update_status = update_transition(s.update_status, UpdateEvent.DownloadStarted)
+    s.update_error = ""
+    s.update_zip_done = false
+    s.update_checksum_done = false
+    s.update_zip.clear()
+    let zip = std.bytes.of_str(s.update_zip_url)
+    let checksum = std.bytes.of_str(s.update_checksum_url)
+    s.update_zip_req = Mac.update_download_start(zip.view_of(), 3u64)
+    s.update_checksum_req = Mac.update_download_start(checksum.view_of(), 4u64)
+    if s.update_zip_req == 0 || s.update_checksum_req == 0 {
+        update_fail(mut s, "Couldn't start the update download")
+    }
+}
+
+priv fn finish_update_download(mut s: State) needs { Mac } {
+    if !s.update_zip_done || !s.update_checksum_done || s.update_status != UpdateStatus.Downloading { return }
+    s.update_status = update_transition(s.update_status, UpdateEvent.VerificationStarted)
+    if !verify_sha256(s.update_zip.view_of(), s.update_checksum) {
+        update_fail(mut s, "The downloaded update checksum did not match")
+        return
+    }
+    let version = std.bytes.of_str(s.update_version)
+    s.update_install_req = Mac.update_install_start(s.update_zip.view_of(), version.view_of())
+    if s.update_install_req == 0 {
+        update_fail(mut s, "Couldn't start the update installer")
+    } else {
+        s.update_status = update_transition(s.update_status, UpdateEvent.InstallationStarted)
+    }
+}
+
 priv fn initial_state() -> State needs { Mac } {
     let key = stored_key()
+    let version = bundle_version()
     Mac.register_monitors()
     let permission = Mac.permission() != 0
     let status = if !permission {
@@ -169,9 +248,15 @@ priv fn initial_state() -> State needs { Mac } {
         source: "No selection yet",
         models: [],
         selected_model: 0,
-        selected_voice: "default"
+        selected_voice: "default",
+        update_auto_check: preference_bool("updates.autoCheck", true),
+        update_current_version: version,
+        update_status: UpdateStatus.Idle
     }
     start_catalog(mut s, true)
+    if s.update_auto_check && auto_check_due(true, update_last_check(), Mac.update_now().to_u64()) {
+        start_update_check(mut s)
+    }
     s
 }
 
@@ -379,6 +464,97 @@ priv fn handle_synth_result(mut s: State, status: i64, len: u64) needs { Mac } {
     s.status = if s.preview { "Preview playing" } else { "Reading" }
 }
 
+priv fn update_check_response(mut s: State, status: i64, len: u64) needs { Mac } {
+    s.update_check_req = 0
+    if status == 404 {
+        s.update_status = update_transition(s.update_status, UpdateEvent.NoReleaseFound)
+        s.update_version = ""
+        s.update_notes_url = ""
+        s.update_error = ""
+        return
+    }
+    if status == 403 || status == 429 {
+        update_fail(mut s, "GitHub's update service rate limit was reached; try again later")
+        return
+    }
+    if status != 0 || len == 0 {
+        update_fail(mut s, "Couldn't reach GitHub Releases; check your network connection")
+        return
+    }
+    let buffer = Vec.filled<u8>(len, 0)
+    let n = Mac.take_result(mut buffer.items.slice_mut(0, len))
+    if n <= 0 {
+        update_fail(mut s, "GitHub returned an empty update response")
+        return
+    }
+    buffer.truncate(n.to_u64())
+    let body = buffer.to_str() ?? ""
+    let release = match parse_release_payload(body) { .Some(value) => value, .None => {
+        update_fail(mut s, "GitHub returned a malformed release or missing verified assets")
+        return
+    } }
+    let current = match parse_version(s.update_current_version) { .Some(value) => value, .None => {
+        update_fail(mut s, "The installed app version is invalid")
+        return
+    } }
+    let available = match parse_version(release.version) { .Some(value) => value, .None => {
+        update_fail(mut s, "The release version is invalid")
+        return
+    } }
+    s.update_version = release.version.clone()
+    s.update_notes_url = release.notes_url.clone()
+    s.update_zip_url = release.zip_url.clone()
+    s.update_checksum_url = release.checksum_url.clone()
+    if compare_versions(available, current) > 0 {
+        s.update_status = update_transition(s.update_status, UpdateEvent.NewVersion)
+        s.update_error = ""
+    } else {
+        s.update_status = update_transition(s.update_status, UpdateEvent.CurrentVersion)
+        s.update_error = ""
+    }
+}
+
+priv fn update_download_response(mut s: State, kind: i64, status: i64, len: u64) needs { Mac } {
+    if status != 0 || len == 0 {
+        update_fail(mut s, if kind == 3 { "Couldn't download the Bekhoon update" } else { "Couldn't download the update checksum" })
+        return
+    }
+    let buffer = Vec.filled<u8>(len, 0)
+    let n = Mac.take_result(mut buffer.items.slice_mut(0, len))
+    if n <= 0 {
+        update_fail(mut s, "The update download was empty")
+        return
+    }
+    if kind == 3 {
+        buffer.truncate(n.to_u64())
+        s.update_zip = buffer
+        s.update_zip_done = true
+    } else {
+        buffer.truncate(n.to_u64())
+        s.update_checksum = buffer.to_str() ?? ""
+        s.update_checksum_done = true
+    }
+    finish_update_download(mut s)
+}
+
+priv fn update_install_response(mut s: State, status: i64, len: u64) needs { Mac } {
+    s.update_install_req = 0
+    if status != 0 {
+        let message = if len > 0 {
+            let buffer = Vec.filled<u8>(len, 0)
+            let n = Mac.take_result(mut buffer.items.slice_mut(0, len))
+            if n > 0 { buffer.truncate(n.to_u64()); buffer.to_str() ?? "Update installation failed" } else { "Update installation failed" }
+        } else {
+            "Update installation failed"
+        }
+        update_fail(mut s, message)
+        return
+    }
+    if len > 0 { Mac.drop_result() }
+    s.update_status = UpdateStatus.Installing
+    Mac.terminate()
+}
+
 priv fn poll_completions(mut s: State) needs { Mac } {
     let meta = Vec.filled<i64>(4, 0)
     loop {
@@ -416,6 +592,16 @@ priv fn poll_completions(mut s: State) needs { Mac } {
                 }
             }
             maybe_finish_catalog(mut s)
+        } else if kind_i == 2 && s.update_check_req != 0 && id == s.update_check_req {
+            if status_i != 0 || len == 0 { Mac.drop_result() }
+            update_check_response(mut s, status_i, len)
+        } else if (kind_i == 3 || kind_i == 4) && (id == s.update_zip_req || id == s.update_checksum_req) {
+            if status_i != 0 || len == 0 { Mac.drop_result() }
+            update_download_response(mut s, kind_i, status_i, len)
+            if kind_i == 3 { s.update_zip_req = 0 } else { s.update_checksum_req = 0 }
+        } else if kind_i == 5 && s.update_install_req != 0 && id == s.update_install_req {
+            if len == 0 { Mac.drop_result() }
+            update_install_response(mut s, status_i, len)
         } else if kind_i == 1 && s.reading && s.synth_req != 0 && id == s.synth_req {
             handle_synth_result(mut s, status_i, len)
         } else {
@@ -430,6 +616,7 @@ priv fn toggle_tables(_value: bool) -> Msg { Msg.ToggleTables }
 priv fn toggle_footers(_value: bool) -> Msg { Msg.ToggleFooters }
 priv fn toggle_code(_value: bool) -> Msg { Msg.ToggleCode }
 priv fn toggle_navigation(_value: bool) -> Msg { Msg.ToggleNavigation }
+priv fn toggle_update_auto(_value: bool) -> Msg { Msg.ToggleUpdates }
 
 @derive(Copy)
 priv struct UiTheme {
@@ -525,6 +712,27 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                     v.toggle_styled("code", if s.skip.code { "✓  Code" } else { "Code" }, s.skip.code, if s.skip.code { t.toggle_on } else { t.toggle_off }, toggle_code)
                     v.toggle_styled("navigation", if s.skip.navigation { "✓  Navigation" } else { "Navigation" }, s.skip.navigation, if s.skip.navigation { t.toggle_on } else { t.toggle_off }, toggle_navigation)
                 }
+            }
+            v.col("updates", ui.Box { gap: 8.0, style: t.panel_subtle }) { mut v =>
+                v.row("updates-heading", ui.Box { gap: 8.0 }) { mut v =>
+                    v.col("updates-title", ui.Box { gap: 2.0 }) { mut v =>
+                        v.label_styled("UPDATES", t.eyebrow)
+                        v.label_styled("Stay current", t.title)
+                    }
+                    v.label_styled("v${s.update_current_version}", t.status)
+                }
+                v.label_styled(update_status_label(s.update_status, s.update_version, s.update_error), t.body)
+                v.row("updates-actions", ui.Box { gap: 8.0 }) { mut v =>
+                    v.toggle_styled("update-auto", if s.update_auto_check { "✓  Automatically check for updates" } else { "Automatically check for updates" }, s.update_auto_check, if s.update_auto_check { t.toggle_on } else { t.toggle_off }, toggle_update_auto)
+                    v.button_styled("check-updates", "Check for Updates", t.secondary, Msg.CheckUpdates)
+                    if s.update_status == UpdateStatus.UpdateAvailable {
+                        v.button_styled("update-now", "Update & Relaunch", t.primary, Msg.Update)
+                    }
+                    if !s.update_notes_url.is_empty() {
+                        v.button_styled("release-notes", "Release notes", t.secondary, Msg.OpenRelease)
+                    }
+                }
+                v.label_styled("Updates use GitHub Releases. Downloads are verified before installation. Ad-hoc signing may require Accessibility permission again after an update.", t.muted)
             }
             v.row("lower", ui.Box { gap: 12.0 }) { mut v =>
                 v.col("account", ui.Box { gap: 8.0, style: t.panel_subtle }) { mut v =>
@@ -627,6 +835,13 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Mac 
             s.skip.navigation = !s.skip.navigation
             save_preference_bool("skip_navigation", s.skip.navigation)
         }
+        Msg.ToggleUpdates => {
+            s.update_auto_check = !s.update_auto_check
+            save_preference_bool("updates.autoCheck", s.update_auto_check)
+            if s.update_auto_check && auto_check_due(true, update_last_check(), Mac.update_now().to_u64()) {
+                start_update_check(mut s)
+            }
+        }
         Msg.Read => {
             start_selection(mut s, bridge_text(1))
         }
@@ -651,6 +866,17 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Mac 
         }
         Msg.Refresh => {
             start_catalog(mut s, false)
+        }
+        Msg.CheckUpdates => {
+            start_update_check(mut s)
+        }
+        Msg.Update => {
+            start_update_download(mut s)
+        }
+        Msg.OpenRelease => {
+            if !s.update_notes_url.is_empty() {
+                open_release_url(s.update_notes_url)
+            }
         }
         Msg.OpenPermission => Mac.open_privacy_settings()
         Msg.SelectModel(index) => {
@@ -692,6 +918,10 @@ priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Mac 
         Msg.Tick => {
             refresh_permission(mut s)
             poll_completions(mut s)
+            let now = Mac.update_now()
+            if s.update_auto_check && now > 0 && s.update_check_req == 0 && s.update_install_req == 0 && s.update_status != UpdateStatus.UpdateAvailable && s.update_status != UpdateStatus.Downloading && s.update_status != UpdateStatus.Verifying && s.update_status != UpdateStatus.Installing && auto_check_due(true, update_last_check(), now.to_u64()) {
+                start_update_check(mut s)
+            }
             let trigger = Mac.poll_trigger()
             if trigger != 0 && s.auto_read {
                 let selected = bridge_text(1)

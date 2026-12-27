@@ -1,0 +1,47 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood 0.0.23
+        shell: bash
+        run: |
+          curl --fail --silent --show-error --location \
+            https://raw.githubusercontent.com/anomalyco/blood/v0.0.23/tools/install/install.sh | sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Test, lint, and build
+        run: |
+          blood check
+          blood test
+          blood lint
+          scripts/build-app.sh
+      - name: Verify release version
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag_version="${GITHUB_REF_NAME#v}"
+          plist_version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Bekhoon.app/Contents/Info.plist)
+          package_version=$(sed -n 's/^[[:space:]]*version: "\([^"]*\)"/\1/p' package.blood)
+          test "$tag_version" = "$plist_version" || { echo "tag $tag_version does not match Info.plist $plist_version" >&2; exit 1; }
+          test "$tag_version" = "$package_version" || { echo "tag $tag_version does not match package.blood $package_version" >&2; exit 1; }
+      - name: Package release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          ditto -c -k --sequesterRsrc --keepParent Bekhoon.app Bekhoon.zip
+          shasum -a 256 Bekhoon.zip | awk '{print $1}' > Bekhoon.zip.sha256
+          test "$(wc -c < Bekhoon.zip.sha256 | tr -d ' ')" -eq 65
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" Bekhoon.zip Bekhoon.zip.sha256 --generate-notes

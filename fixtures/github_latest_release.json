@@ -1,0 +1,14 @@
+{
+  "tag_name": "v0.3.0",
+  "html_url": "https://github.com/banihas/bekhoon/releases/tag/v0.3.0",
+  "assets": [
+    {
+      "name": "Bekhoon.zip",
+      "browser_download_url": "https://github.com/banihas/bekhoon/releases/download/v0.3.0/Bekhoon.zip"
+    },
+    {
+      "name": "Bekhoon.zip.sha256",
+      "browser_download_url": "https://github.com/banihas/bekhoon/releases/download/v0.3.0/Bekhoon.zip.sha256"
+    }
+  ]
+}

@@ -22,6 +22,15 @@ extern service Mac {
     fn set_string(key: [u8], value: [u8]) -> () = "bekhoon_set_string"
     fn register_monitors() -> i64 = "bekhoon_register_monitors"
     fn poll_trigger() -> i64 = "bekhoon_poll_trigger"
+    fn update_check_start() -> u64 = "bekhoon_update_check_start"
+    fn update_download_start(url: [u8], kind: u64) -> u64 = "bekhoon_update_download_start"
+    fn update_install_start(zip: [u8], version: [u8]) -> u64 = "bekhoon_update_install_start"
+    fn bundle_version(mut out: [u8]) -> i64 = "bekhoon_bundle_version"
+    fn update_last_check() -> i64 = "bekhoon_update_last_check"
+    fn update_set_last_check() -> () = "bekhoon_update_set_last_check"
+    fn update_now() -> i64 = "bekhoon_update_now"
+    fn open_release_url(url: [u8]) -> () = "bekhoon_open_release_url"
+    fn terminate() -> () = "bekhoon_terminate"
 }
 
 pub fn bridge_text(kind: u64) -> str needs { Mac } {
@@ -61,6 +70,24 @@ pub fn persist_key(key: str) -> bool needs { Mac } {
         let bytes = std.bytes.of_str(key)
         Mac.write_key(bytes.view_of()) != 0
     }
+}
+
+pub fn bundle_version() -> str needs { Mac } {
+    let buffer = Vec.filled<u8>(128, 0)
+    let count = Mac.bundle_version(mut buffer.items.slice_mut(0, buffer.len()))
+    if count <= 0 { return "0.0.0" }
+    buffer.truncate(count.to_u64())
+    buffer.to_str() ?? "0.0.0"
+}
+
+pub fn update_last_check() -> u64 needs { Mac } {
+    let value = Mac.update_last_check()
+    if value > 0 { value.to_u64() } else { 0 }
+}
+
+pub fn open_release_url(url: str) needs { Mac } {
+    let bytes = std.bytes.of_str(url)
+    Mac.open_release_url(bytes.view_of())
 }
 
 pub fn preference_bool(name: str, fallback: bool) -> bool needs { Mac } {

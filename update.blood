@@ -1,0 +1,251 @@
+namespace bekhoon
+
+pub struct SemVersion {
+    pub major: u64
+    pub minor: u64
+    pub patch: u64
+    pub prerelease: str
+}
+
+@derive(Copy, Eq)
+pub enum UpdateStatus {
+    Idle
+    Checking
+    NoRelease
+    UpToDate
+    UpdateAvailable
+    Downloading
+    Verifying
+    Installing
+    Error
+}
+
+@derive(Copy, Eq)
+pub enum UpdateEvent {
+    CheckStarted
+    NoReleaseFound
+    CurrentVersion
+    NewVersion
+    DownloadStarted
+    VerificationStarted
+    InstallationStarted
+    Failed
+}
+
+pub struct UpdateRelease {
+    pub version: str
+    pub notes_url: str
+    pub zip_url: str
+    pub checksum_url: str
+}
+
+@derive(std.Json)
+priv struct JsonReleaseAsset {
+    name: Option<str> = .None
+    browser_download_url: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct JsonRelease {
+    tag_name: Option<str> = .None
+    html_url: Option<str> = .None
+    assets: Vec<JsonReleaseAsset> = []
+}
+
+priv fn decimal(text: str) -> Option<u64> {
+    if text.is_empty() || (text.len() > 1 && text.byte(0) == '0') { return .None }
+    let value: u64 = 0
+    for at in 0..text.len() {
+        let digit = text.byte(at)
+        if digit < '0' || digit > '9' { return .None }
+        value = value * 10 + (digit - '0').to_u64()
+    }
+    .Some(value)
+}
+
+priv fn valid_identifier(text: str) -> bool {
+    if text.is_empty() { return false }
+    for at in 0..text.len() {
+        let c = text.byte(at)
+        let alpha = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        let numeric = c >= '0' && c <= '9'
+        if !alpha && !numeric && c != '-' { return false }
+    }
+    true
+}
+
+pub fn parse_version(input: str) -> Option<SemVersion> {
+    let raw = input.trim()
+    let without_v = if raw.starts_with("v") { raw[1..].clone() } else { raw.clone() }
+    if without_v.is_empty() { return .None }
+    let plus = without_v.find("+") catch { NotFound { .. } => without_v.len() }
+    let without_build = without_v[0..plus].clone()
+    let dash = without_build.find("-") catch { NotFound { .. } => without_build.len() }
+    let core = without_build[0..dash].clone()
+    let prerelease = if dash < without_build.len() { without_build[dash + 1..].clone() } else { "" }
+    let parts = core.split(".")
+    if parts.len() != 3 { return .None }
+    let major = match decimal(parts[0]) { .Some(value) => value, .None => return .None }
+    let minor = match decimal(parts[1]) { .Some(value) => value, .None => return .None }
+    let patch = match decimal(parts[2]) { .Some(value) => value, .None => return .None }
+    if !prerelease.is_empty() {
+        let identifiers = prerelease.split(".")
+        for identifier in identifiers {
+            if !valid_identifier(identifier) { return .None }
+            if decimal(identifier).is_some() && identifier.len() > 1 && identifier.byte(0) == '0' { return .None }
+        }
+    }
+    .Some(SemVersion { major, minor, patch, prerelease })
+}
+
+priv fn compare_text(left: str, right: str) -> i64 {
+    let common = if left.len() < right.len() { left.len() } else { right.len() }
+    for at in 0..common {
+        if left.byte(at) < right.byte(at) { return -1 }
+        if left.byte(at) > right.byte(at) { return 1 }
+    }
+    if left.len() < right.len() { -1 } else if left.len() > right.len() { 1 } else { 0 }
+}
+
+priv fn compare_prerelease(left: str, right: str) -> i64 {
+    if left.is_empty() && right.is_empty() { return 0 }
+    if left.is_empty() { return 1 }
+    if right.is_empty() { return -1 }
+    let a = left.split(".")
+    let b = right.split(".")
+    let common = if a.len() < b.len() { a.len() } else { b.len() }
+    for at in 0..common {
+        let ai = a[at]
+        let bi = b[at]
+        let an = decimal(ai)
+        let bn = decimal(bi)
+        if an.is_some() && bn.is_some() {
+            let av = an.unwrap_or(0)
+            let bv = bn.unwrap_or(0)
+            if av < bv { return -1 }
+            if av > bv { return 1 }
+        } else if an.is_some() {
+            return -1
+        } else if bn.is_some() {
+            return 1
+        } else {
+            let result = compare_text(ai, bi)
+            if result != 0 { return result }
+        }
+    }
+    if a.len() < b.len() { -1 } else if a.len() > b.len() { 1 } else { 0 }
+}
+
+pub fn compare_versions(left: SemVersion, right: SemVersion) -> i64 {
+    if left.major < right.major { return -1 }
+    if left.major > right.major { return 1 }
+    if left.minor < right.minor { return -1 }
+    if left.minor > right.minor { return 1 }
+    if left.patch < right.patch { return -1 }
+    if left.patch > right.patch { return 1 }
+    compare_prerelease(left.prerelease, right.prerelease)
+}
+
+priv fn release_url_valid(url: str) -> bool {
+    url.starts_with("https://github.com/banihas/bekhoon/releases/download/") && !url.contains("\\") && !url.contains("..")
+}
+
+pub fn parse_release_payload(body: str) -> Option<UpdateRelease> {
+    let decoded = try { std.json.decode<JsonRelease>(body)? } catch { std.json.Bad { .. } => return .None }
+    let tag = match decoded.tag_name { .Some(value) => value, .None => return .None }
+    let version = match parse_version(tag) { .Some(value) => value, .None => return .None }
+    let notes_url = match decoded.html_url { .Some(value) => value, .None => return .None }
+    if !notes_url.starts_with("https://github.com/banihas/bekhoon/releases/") { return .None }
+    let version_text = if version.prerelease.is_empty() {
+        "${version.major}.${version.minor}.${version.patch}"
+    } else {
+        "${version.major}.${version.minor}.${version.patch}-${version.prerelease}"
+    }
+    let zip_url = ""
+    let checksum_url = ""
+    for asset in move decoded.assets {
+        let name = match asset.name { .Some(value) => value, .None => continue }
+        let url = match asset.browser_download_url { .Some(value) => value, .None => continue }
+        if !release_url_valid(url) { continue }
+        if name == "Bekhoon.zip" { zip_url = url.clone() }
+        if name == "Bekhoon.zip.sha256" { checksum_url = url.clone() }
+    }
+    if zip_url.is_empty() || checksum_url.is_empty() { return .None }
+    .Some(UpdateRelease { version: version_text, notes_url, zip_url, checksum_url })
+}
+
+priv fn checksum_token(text: str) -> str {
+    let trimmed = text.trim()
+    let end = trimmed.len()
+    for at in 0..trimmed.len() {
+        let c = trimmed.byte(at)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            end = at
+            break
+        }
+    }
+    trimmed[0..end].clone()
+}
+
+pub fn valid_checksum_text(text: str) -> bool {
+    let token = checksum_token(text)
+    if token.len() != 64 { return false }
+    for at in 0..token.len() {
+        let c = token.byte(at)
+        let digit = c >= '0' && c <= '9'
+        let lower = c >= 'a' && c <= 'f'
+        if !digit && !lower { return false }
+    }
+    true
+}
+
+pub fn sha256_hex(bytes: [u8]) -> str {
+    let digest = std.crypto.sha256(bytes)
+    let digits = "0123456789abcdef"
+    let encoded = std.bytes.Bytes.with_capacity(64)
+    for at in 0..32 {
+        let value = digest[at]
+        encoded.push_byte(digits.byte((value / 16u8).to_u64()))
+        encoded.push_byte(digits.byte((value % 16u8).to_u64()))
+    }
+    encoded.to_str() ?? ""
+}
+
+pub fn verify_sha256(bytes: [u8], checksum: str) -> bool {
+    if !valid_checksum_text(checksum) { return false }
+    sha256_hex(bytes) == checksum_token(checksum)
+}
+
+pub fn auto_check_due(enabled: bool, last_check: u64, now: u64) -> bool {
+    if !enabled { return false }
+    if last_check == 0 { return true }
+    if now < last_check { return true }
+    now - last_check >= 86400u64
+}
+
+pub fn update_transition(status: UpdateStatus, event: UpdateEvent) -> UpdateStatus {
+    match event {
+        .CheckStarted => .Checking,
+        .NoReleaseFound => .NoRelease,
+        .CurrentVersion => .UpToDate,
+        .NewVersion => .UpdateAvailable,
+        .DownloadStarted => .Downloading,
+        .VerificationStarted => .Verifying,
+        .InstallationStarted => .Installing,
+        .Failed => .Error
+    }
+}
+
+pub fn update_status_label(status: UpdateStatus, version: str, error: str) -> str {
+    match status {
+        .Idle => "Not checked yet",
+        .Checking => "Checking for updates...",
+        .NoRelease => "No published release yet",
+        .UpToDate => "Bekhoon is up to date",
+        .UpdateAvailable => "Version ${version} is available",
+        .Downloading => "Downloading ${version}...",
+        .Verifying => "Verifying download...",
+        .Installing => "Installing ${version}...",
+        .Error => if error.is_empty() { "Update check failed" } else { error.clone() }
+    }
+}

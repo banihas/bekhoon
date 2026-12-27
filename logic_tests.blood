@@ -218,3 +218,55 @@ test "refresh without pricing keeps prior metadata for matching audio models" {
         assert carried[0].quality.contains("rank 2")
     }
 }
+
+test "semantic versions order stable and prerelease releases" {
+    let stable = parse_version("v1.2.3")
+    let patch = parse_version("1.2.4")
+    let prerelease = parse_version("1.2.3-rc.1")
+    assert stable.is_some()
+    assert compare_versions(stable.clone().unwrap_or(SemVersion { major: 0, minor: 0, patch: 0, prerelease: "" }), patch.unwrap_or(SemVersion { major: 0, minor: 0, patch: 0, prerelease: "" })) < 0
+    assert compare_versions(prerelease.unwrap_or(SemVersion { major: 0, minor: 0, patch: 0, prerelease: "" }), stable.unwrap_or(SemVersion { major: 0, minor: 0, patch: 0, prerelease: "" })) < 0
+    assert parse_version("1.2").is_none()
+    assert parse_version("1.02.3").is_none()
+}
+
+test "GitHub release fixture selects only trusted assets" {
+    provide { std.sys.Host } {
+        let body = std.sys.Fs.read_text("fixtures/github_latest_release.json")?
+        let release = parse_release_payload(body)
+        assert release.is_some()
+        let info = release.unwrap_or(UpdateRelease { version: "", notes_url: "", zip_url: "", checksum_url: "" })
+        assert info.version == "0.3.0"
+        assert info.zip_url.starts_with("https://github.com/banihas/bekhoon/releases/download/")
+        assert info.checksum_url.ends_with("Bekhoon.zip.sha256")
+    }
+}
+
+test "checksum text rejects malformed values and verifies fixture bytes" {
+    provide { std.sys.Host } {
+        let bytes = std.bytes.of_str("Bekhoon fixture\n")
+        let checksum = std.sys.Fs.read_text("fixtures/checksum.txt")?
+        assert valid_checksum_text(checksum)
+        assert verify_sha256(bytes.view_of(), checksum)
+        assert !valid_checksum_text("4AB11C9AB11B9058452C0E1CD531E1E457095C1261712340AB541F990C507B25")
+        assert !verify_sha256(bytes.view_of(), "not-a-checksum")
+    }
+}
+
+test "release parser rejects untrusted download URLs" {
+    let body = "{\"tag_name\":\"v0.3.0\",\"html_url\":\"https://github.com/banihas/bekhoon/releases/tag/v0.3.0\",\"assets\":[{\"name\":\"Bekhoon.zip\",\"browser_download_url\":\"http://example.test/Bekhoon.zip\"},{\"name\":\"Bekhoon.zip.sha256\",\"browser_download_url\":\"https://github.com/banihas/bekhoon/releases/download/v0.3.0/Bekhoon.zip.sha256\"}]}"
+    assert parse_release_payload(body).is_none()
+}
+
+test "update auto-check gate and state transitions are deterministic" {
+    assert auto_check_due(true, 0, 1)
+    assert !auto_check_due(false, 0, 90000)
+    assert !auto_check_due(true, 100, 100 + 86399)
+    assert auto_check_due(true, 100, 100 + 86400)
+    assert update_transition(UpdateStatus.Idle, UpdateEvent.CheckStarted) == UpdateStatus.Checking
+    assert update_transition(UpdateStatus.Checking, UpdateEvent.NewVersion) == UpdateStatus.UpdateAvailable
+    assert update_transition(UpdateStatus.UpdateAvailable, UpdateEvent.DownloadStarted) == UpdateStatus.Downloading
+    assert update_transition(UpdateStatus.Downloading, UpdateEvent.VerificationStarted) == UpdateStatus.Verifying
+    assert update_transition(UpdateStatus.Verifying, UpdateEvent.InstallationStarted) == UpdateStatus.Installing
+    assert update_transition(UpdateStatus.Checking, UpdateEvent.Failed) == UpdateStatus.Error
+}
