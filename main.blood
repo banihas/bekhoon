@@ -957,6 +957,7 @@ pub fn main() -> u8 {
                 opened = true
                 let _ = r.with_window(ui.app.MAIN, { mut sh =>
                     let _ = sh.register_hotkey(1u32, 15u32, ui.Mods { cmd: true, opt: true })
+                    let _ = Mac.set_ui_host(sh.host_handle())
                 })
                 let _ = r.send(mut state, ui.app.MAIN, Msg.Tick, { mut s, move msg, mut cmds => update(mut s, move msg, mut cmds) })
             }

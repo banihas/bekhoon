@@ -4,6 +4,7 @@
 #import <Foundation/Foundation.h>
 #import <Security/Security.h>
 #import <dispatch/dispatch.h>
+#import <objc/runtime.h>
 #import <stdatomic.h>
 #import <unistd.h>
 
@@ -11,7 +12,15 @@
 // copies data across explicit byte buffers; it never logs selected text or keys.
 static AVAudioPlayer *g_player = nil;
 static id g_mouse_monitor = nil;
+static uint64_t g_ui_host = 0;
+static CFMachPortRef g_pointer_tap = NULL;
+static CFRunLoopSourceRef g_pointer_tap_source = NULL;
+static BOOL g_pointer_tap_listen_only = NO;
+static CGRect g_pointer_window_rect = {{0, 0}, {0, 0}};
+static void (*g_original_window_send_event)(id, SEL, NSEvent *) = NULL;
 static id g_activate_observer = nil;
+
+extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
 static pid_t g_last_external_pid = 0;
 static _Atomic int g_triggered = 0;
 static BOOL g_mouse_down = NO;
@@ -798,7 +807,7 @@ uint64_t bekhoon_update_check_start(void) {
     request.HTTPMethod = @"GET";
     request.timeoutInterval = 30.0;
     [request setValue:@"application/vnd.github+json" forHTTPHeaderField:@"Accept"];
-    [request setValue:@"Bekhoon/0.2.0 (+https://github.com/banihas/bekhoon)" forHTTPHeaderField:@"User-Agent"];
+    [request setValue:@"Bekhoon/0.2.1 (+https://github.com/banihas/bekhoon)" forHTTPHeaderField:@"User-Agent"];
     NSURLSessionDataTask *task = [http_session() dataTaskWithRequest:request
         completionHandler:^(NSData *data, NSURLResponse *raw, NSError *error) {
             int64_t status = -1;
@@ -1075,6 +1084,213 @@ int64_t bekhoon_get_string(const uint8_t *key, size_t key_len, uint8_t *out, siz
     return [value isKindOfClass:[NSString class]] ? copy_string((NSString *)value, out, cap) : 0;
 }
 
+static uint32_t pointer_mods(NSEventModifierFlags flags) {
+    uint32_t mods = 0;
+    if (flags & NSEventModifierFlagCommand) mods |= 1u;
+    if (flags & NSEventModifierFlagShift) mods |= 2u;
+    if (flags & NSEventModifierFlagOption) mods |= 4u;
+    if (flags & NSEventModifierFlagControl) mods |= 8u;
+    return mods;
+}
+
+static NSView *pointer_view(NSWindow *window) {
+    if (!window || !window.contentView) return nil;
+    Class metal_class = NSClassFromString(@"UiMetalView");
+    if (!metal_class) return window.contentView;
+    for (NSView *view in window.contentView.subviews) {
+        if ([view isKindOfClass:metal_class]) return view;
+    }
+    return window.contentView;
+}
+
+static BOOL post_pointer_event(NSEvent *event) {
+    if (!event || !event.window || g_ui_host == 0) return NO;
+    NSView *view = pointer_view(event.window);
+    NSPoint point = [view convertPoint:event.locationInWindow fromView:nil];
+    int64_t x = (int64_t)lround(point.x * 16.0);
+    int64_t y = (int64_t)lround(point.y * 16.0);
+    uint32_t mods = pointer_mods(event.modifierFlags);
+    switch (event.type) {
+        case NSEventTypeLeftMouseDown:
+            return blood_ui_post_event(g_ui_host, 4u, mods, x, y) != 0;
+        case NSEventTypeLeftMouseUp:
+            return blood_ui_post_event(g_ui_host, 5u, mods, x, y) != 0;
+        case NSEventTypeScrollWheel: {
+            double unit = event.hasPreciseScrollingDeltas ? 16.0 : 640.0;
+            int64_t dx = (int64_t)lround(event.scrollingDeltaX * unit);
+            int64_t dy = (int64_t)lround(event.scrollingDeltaY * unit);
+            if (dx == 0 && dy == 0) return YES;
+            return blood_ui_post_event(g_ui_host, 3u, mods, x, y) != 0 &&
+                   blood_ui_post_event(g_ui_host, 6u, mods, dx, dy) != 0;
+        }
+        default:
+            return NO;
+    }
+}
+
+static BOOL view_contains_hit(NSView *view, NSView *hit) {
+    for (NSView *node = hit; node; node = node.superview) {
+        if (node == view) return YES;
+    }
+    return NO;
+}
+
+static BOOL window_event_hits_metal(NSWindow *window, NSEvent *event, NSView **view_out) {
+    NSView *view = pointer_view(window);
+    if (!view || !window.contentView || view.hidden || view.alphaValue == 0.0) return NO;
+    NSPoint content_point = [window.contentView convertPoint:event.locationInWindow fromView:nil];
+    NSView *hit = [window.contentView hitTest:content_point];
+    if (!view_contains_hit(view, hit)) return NO;
+    if (view_out) *view_out = view;
+    return YES;
+}
+
+static void bekhoon_window_send_event(id self, SEL selector, NSEvent *event) {
+    NSWindow *window = (NSWindow *)self;
+    NSEventType type = event.type;
+    BOOL pointer = type == NSEventTypeLeftMouseDown ||
+                   type == NSEventTypeLeftMouseUp ||
+                   type == NSEventTypeLeftMouseDragged;
+    NSView *view = nil;
+    if (!g_pointer_tap_listen_only && g_ui_host != 0 && pointer && window_event_hits_metal(window, event, &view)) {
+        if (type == NSEventTypeLeftMouseDown) {
+            if (!window.isKeyWindow) {
+                [window makeKeyAndOrderFront:nil];
+                [NSApp activateIgnoringOtherApps:YES];
+            }
+            // Blood's standard-window pump calls -[NSWindow sendEvent:] directly. That
+            // bypasses NSEvent's local-monitor hook, so UiMetalView never gets the down
+            // event. Post the same fixed-point event to Blood and suppress AppKit's
+            // responder dispatch; the pump supplies the matching release on the next turn.
+            if (post_pointer_event(event)) return;
+        } else if (type == NSEventTypeLeftMouseUp || type == NSEventTypeLeftMouseDragged) {
+            // EV_UP/EV_MOVE were already queued by Blood's poller before it entered
+            // -[NSWindow sendEvent:]. Avoid a second responder dispatch for the Metal view.
+            return;
+        }
+    }
+    if (g_original_window_send_event) g_original_window_send_event(self, selector, event);
+}
+
+static NSWindow *bekhoon_main_window(void);
+static void update_pointer_window_rect(NSWindow *window);
+
+static uint32_t pointer_mods_from_cg_flags(CGEventFlags flags) {
+    uint32_t mods = 0;
+    if (flags & kCGEventFlagMaskCommand) mods |= 1u;
+    if (flags & kCGEventFlagMaskShift) mods |= 2u;
+    if (flags & kCGEventFlagMaskAlternate) mods |= 4u;
+    if (flags & kCGEventFlagMaskControl) mods |= 8u;
+    return mods;
+}
+
+static BOOL post_screen_pointer_event(CGEventType type, CGEventRef event) {
+    CGPoint point = CGEventGetLocation(event);
+    NSWindow *window = bekhoon_main_window();
+    NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+    if (g_ui_host == 0 || !window || !front || front.processIdentifier != getpid()) return NO;
+    update_pointer_window_rect(window);
+    if (!CGRectContainsPoint(g_pointer_window_rect, point) ||
+        point.y < g_pointer_window_rect.origin.y + 32.0) return NO;
+    int64_t x = (int64_t)lround((point.x - g_pointer_window_rect.origin.x) * 16.0);
+    int64_t y = (int64_t)lround((point.y - g_pointer_window_rect.origin.y) * 16.0);
+    uint32_t mods = pointer_mods_from_cg_flags(CGEventGetFlags(event));
+    if (type == kCGEventLeftMouseDown) return blood_ui_post_event(g_ui_host, 4u, mods, x, y) != 0;
+    if (type == kCGEventLeftMouseUp) return blood_ui_post_event(g_ui_host, 5u, mods, x, y) != 0;
+    if (type == kCGEventScrollWheel) {
+        int64_t dx = CGEventGetIntegerValueField(event, kCGScrollWheelEventPointDeltaAxis2) * 16;
+        int64_t dy = CGEventGetIntegerValueField(event, kCGScrollWheelEventPointDeltaAxis1) * 16;
+        if (dx == 0 && dy == 0) return YES;
+        return blood_ui_post_event(g_ui_host, 3u, mods, x, y) != 0 &&
+               blood_ui_post_event(g_ui_host, 6u, mods, dx, dy) != 0;
+    }
+    return NO;
+}
+
+static CGEventRef pointer_tap_callback(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *ctx) {
+    (void)proxy; (void)ctx;
+    if (type == kCGEventLeftMouseDown || type == kCGEventLeftMouseUp || type == kCGEventScrollWheel) {
+        BOOL forwarded = post_screen_pointer_event(type, event);
+        if (forwarded) {
+            if (type == kCGEventLeftMouseDown) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [NSApp activateIgnoringOtherApps:YES];
+                });
+            }
+            return g_pointer_tap_listen_only ? event : NULL;
+        }
+    }
+    return event;
+}
+
+static NSWindow *bekhoon_main_window(void) {
+    NSWindow *window = NSApp.keyWindow;
+    if (window) return window;
+    for (NSWindow *candidate in NSApp.windows) {
+        if (candidate.isVisible && candidate.title.length > 0) return candidate;
+    }
+    return nil;
+}
+
+static void update_pointer_window_rect(NSWindow *window) {
+    if (!window) return;
+    NSScreen *screen = window.screen ?: NSScreen.mainScreen;
+    if (!screen) return;
+    CGRect frame = window.frame;
+    CGRect screen_frame = screen.frame;
+    g_pointer_window_rect = CGRectMake(frame.origin.x,
+        CGRectGetMaxY(screen_frame) - CGRectGetMaxY(frame), frame.size.width, frame.size.height);
+}
+
+static BOOL install_pointer_tap(NSWindow *window) {
+    if (g_pointer_tap || !window) return g_pointer_tap != NULL;
+    update_pointer_window_rect(window);
+    NSScreen *screen = window.screen ?: NSScreen.mainScreen;
+    if (!screen) return NO;
+    CGEventMask mask = CGEventMaskBit(kCGEventLeftMouseDown) |
+                       CGEventMaskBit(kCGEventLeftMouseUp) |
+                       CGEventMaskBit(kCGEventScrollWheel);
+    g_pointer_tap = CGEventTapCreate(kCGHIDEventTap, kCGHeadInsertEventTap,
+        kCGEventTapOptionDefault, mask, pointer_tap_callback, NULL);
+    if (!g_pointer_tap) {
+        g_pointer_tap = CGEventTapCreate(kCGSessionEventTap, kCGTailAppendEventTap,
+            kCGEventTapOptionListenOnly, mask, pointer_tap_callback, NULL);
+        g_pointer_tap_listen_only = (g_pointer_tap != NULL);
+    }
+    if (!g_pointer_tap) return NO;
+    g_pointer_tap_source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, g_pointer_tap, 0);
+    if (!g_pointer_tap_source) {
+        CFRelease(g_pointer_tap);
+        g_pointer_tap = NULL;
+        return NO;
+    }
+    CFRunLoopAddSource(CFRunLoopGetMain(), g_pointer_tap_source, kCFRunLoopCommonModes);
+    CGEventTapEnable(g_pointer_tap, true);
+    return YES;
+}
+
+static BOOL install_window_event_hook(void) {
+    Class window_class = [NSWindow class];
+    Method method = class_getInstanceMethod(window_class, @selector(sendEvent:));
+    if (!method || g_original_window_send_event) return g_original_window_send_event != NULL;
+    g_original_window_send_event = (void (*)(id, SEL, NSEvent *))method_getImplementation(method);
+    method_setImplementation(method, (IMP)bekhoon_window_send_event);
+    return YES;
+}
+
+int64_t bekhoon_set_ui_host(uint64_t host) {
+    g_ui_host = host;
+    NSWindow *window = bekhoon_main_window();
+    BOOL tap_ok = install_pointer_tap(window);
+    if (!tap_ok) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            NSWindow *late_window = bekhoon_main_window();
+            install_pointer_tap(late_window);
+        });
+    }
+    BOOL hook_ok = install_window_event_hook();
+    return (tap_ok || hook_ok) ? 1 : 0;
+}
 void bekhoon_set_string(const uint8_t *key, size_t key_len, const uint8_t *value, size_t value_len) {
     NSString *name = preference_key(key, key_len);
     NSString *text = string_from_bytes(value, value_len);

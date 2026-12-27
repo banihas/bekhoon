@@ -21,6 +21,7 @@ extern service Mac {
     fn get_string(key: [u8], mut out: [u8]) -> i64 = "bekhoon_get_string"
     fn set_string(key: [u8], value: [u8]) -> () = "bekhoon_set_string"
     fn register_monitors() -> i64 = "bekhoon_register_monitors"
+    fn set_ui_host(host: u64) -> i64 = "bekhoon_set_ui_host"
     fn poll_trigger() -> i64 = "bekhoon_poll_trigger"
     fn update_check_start() -> u64 = "bekhoon_update_check_start"
     fn update_download_start(url: [u8], kind: u64) -> u64 = "bekhoon_update_download_start"
