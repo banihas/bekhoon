@@ -13,11 +13,11 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
-      - name: Install Blood 0.0.23
+      - name: Install Blood 0.0.25
         shell: bash
         run: |
           curl --fail --silent --show-error --location \
-            https://raw.githubusercontent.com/anomalyco/blood/v0.0.23/tools/install/install.sh | sh
+            https://raw.githubusercontent.com/anomalyco/blood/v0.0.25/tools/install/install.sh | sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Test, lint, and build
         run: |
