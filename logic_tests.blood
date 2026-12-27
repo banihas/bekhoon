@@ -263,7 +263,7 @@ test "release parser rejects untrusted download URLs" {
 }
 
 test "release parser rejects overflow version metadata" {
-    let body = "{\"tag_name\":\"v99999999999999999999999999.0.0\",\"html_url\":\"https://github.com/banihas/bekhoon/releases/tag/v99999999999999999999999999.0.0\",\"assets\":[]}" 
+    let body = "{\"tag_name\":\"v99999999999999999999999999.0.0\",\"html_url\":\"https://github.com/banihas/bekhoon/releases/tag/v99999999999999999999999999.0.0\",\"assets\":[]}"
     assert parse_release_payload(body).is_none()
 }
 
